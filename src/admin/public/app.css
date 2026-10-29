@@ -520,6 +520,18 @@ h3 {
   border-color: transparent;
 }
 
+.sync-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.sync-box:empty {
+  display: none;
+}
+
 .notice {
   display: flex;
   gap: 12px;

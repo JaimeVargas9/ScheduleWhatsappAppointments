@@ -32,7 +32,18 @@ export class FakeCalendar implements CalendarClient {
   async listEvents(calendarId: string): Promise<CalendarEvent[]> {
     return [...this.events.entries()]
       .filter(([, e]) => e.calendarId === calendarId)
-      .map(([id, e]) => ({ id, summary: e.summary, start: e.start, end: e.end, transparent: !!e.cancelled }));
+      .map(([id, e]) => ({
+        id,
+        summary: e.summary,
+        description: e.description,
+        start: e.start,
+        end: e.end,
+        transparent: !!e.cancelled,
+      }));
+  }
+
+  async deleteEvent(_calendarId: string, eventId: string) {
+    this.events.delete(eventId);
   }
 
   block(calendarId: string, start: string, end: string) {

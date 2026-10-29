@@ -5,6 +5,7 @@ import type { ChatMessage, LLMProvider, LLMReply } from '../src/ai/llm.js';
 import { buildSystemPrompt } from '../src/ai/prompt.js';
 import { withLegacyPromptDefaults } from '../src/tenants/schema.js';
 import { BookingService } from '../src/booking/service.js';
+import { SyncWorker } from '../src/sync/worker.js';
 import { appointmentsInRange, getOrCreateConversation } from '../src/db/repos.js';
 import { SHEET_HEADER } from '../src/google/sheets.js';
 import { fakeGoogle } from './fakes.js';
@@ -46,7 +47,13 @@ async function setup(now = '2026-10-27T08:00') {
   const db = await testDb(tenant);
   const g = fakeGoogle();
   const clock = { now: at(now) };
-  const booking = new BookingService(db, g.google, () => clock.now);
+  const worker = new SyncWorker(db, g.google);
+  const booking = new BookingService(
+    db,
+    g.google,
+    () => clock.now,
+    () => worker.runOnce(),
+  );
   const conv = await getOrCreateConversation(db, tenant.id, PHONE, `${PHONE}@s.whatsapp.net`);
   const handoffs: string[] = [];
   const send = (llm: LLMProvider, text: string) =>

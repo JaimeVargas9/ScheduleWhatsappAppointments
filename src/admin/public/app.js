@@ -344,6 +344,7 @@ async function agenda(alive) {
   setView(`
     <div class="page-head"><div><h1>Agenda</h1><p class="sub">Las citas que ha reservado el asistente y lo que ya tienes ocupado en Google Calendar.</p></div></div>
     <div id="cal-warning"></div>
+    <div id="sync-box" class="sync-box"></div>
     <div class="card cal-card"><div id="cal"></div>
       <div class="legend">
         <span><i style="background:var(--brand)"></i>Confirmada</span>
@@ -392,7 +393,50 @@ async function agenda(alive) {
   });
   state.calendar = cal;
   cal.render();
-  every(30000, () => state.calendar === cal && cal.refetchEvents());
+  loadSyncBox(alive);
+  every(30000, () => {
+    if (state.calendar !== cal) return;
+    cal.refetchEvents();
+    loadSyncBox(alive);
+  });
+}
+
+const SYNC_BADGE = {
+  sincronizada: ['ok', 'Al día en Calendar y Sheets'],
+  pendiente: ['warn', 'Pendiente de pasar a Google'],
+  error: ['bad', 'Error al pasar a Google'],
+};
+
+async function loadSyncBox(alive) {
+  const box = $('#sync-box');
+  if (!box) return;
+  const s = await api(`/api/tenants/${state.tenant}/sync`).catch(() => null);
+  if (!s || !alive() || !$('#sync-box')) return;
+  const summary = s.fallidos
+    ? `<span class="badge bad">${s.fallidos} cambio(s) sin pasar a Google</span>`
+    : s.pendientes
+      ? `<span class="badge warn">${s.pendientes} cambio(s) pendientes de pasar a Google</span>`
+      : `<span class="badge ok">Calendar y Sheets al día</span>`;
+  box.innerHTML = `${summary}<button type="button" class="btn btn-secondary" id="resync">${icon('refresh')}Resincronizar</button>`;
+  $('#resync').onclick = async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const r = await api(`/api/tenants/${state.tenant}/sync/reconcile`, { method: 'POST', body: '{}' });
+      const fixed = r.encolados + r.eventosBorrados;
+      toast(
+        r.errores.length
+          ? `No se pudo comprobar todo: ${r.errores.join(' · ')}`
+          : fixed
+            ? `Corrigiendo ${fixed} diferencia(s) con Google.`
+            : 'Todo coincide con Google.',
+        r.errores.length > 0,
+      );
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadSyncBox(alive);
+    state.calendar?.refetchEvents();
+  };
 }
 
 function appointmentStatus(a) {
@@ -430,6 +474,7 @@ function openAppointment(a) {
       ${a.notes ? `<dt>Notas</dt><dd>${esc(a.notes)}</dd>` : ''}
       <dt>Reservada</dt><dd>${esc(when(a.createdAt))}</dd>
       <dt>Código</dt><dd class="mono">${esc(a.code)}</dd>
+      <dt>Google</dt><dd><span class="badge ${SYNC_BADGE[a.sync]?.[0] ?? 'info'}">${SYNC_BADGE[a.sync]?.[1] ?? '—'}</span></dd>
     </dl>
     ${
       active

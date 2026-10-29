@@ -16,7 +16,7 @@ import {
 
 export const nowIso = () => new Date().toISOString();
 
-type Affected = [{ affectedRows: number }, ...unknown[]];
+export type Affected = [{ affectedRows: number }, ...unknown[]];
 
 export async function listTenants(db: Executor): Promise<TenantConfig[]> {
   const rows = await db.select().from(tenants).where(isNull(tenants.deletedAt)).orderBy(asc(tenants.id));
@@ -28,6 +28,12 @@ export async function getTenant(db: Executor, id: string): Promise<TenantConfig 
     .select()
     .from(tenants)
     .where(and(eq(tenants.id, id), isNull(tenants.deletedAt)));
+  return row?.config;
+}
+
+// Includes offboarded businesses: pending sync jobs may still need their configuration.
+export async function getTenantAny(db: Executor, id: string): Promise<TenantConfig | undefined> {
+  const [row] = await db.select().from(tenants).where(eq(tenants.id, id));
   return row?.config;
 }
 

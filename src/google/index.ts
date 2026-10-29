@@ -21,7 +21,7 @@ export function createGoogle(keyFile: string): Google {
   if (!existsSync(keyFile)) {
     const fail = notConfigured(keyFile);
     return {
-      calendar: { freeBusy: fail, createEvent: fail, updateEvent: fail, listEvents: fail },
+      calendar: { freeBusy: fail, createEvent: fail, updateEvent: fail, listEvents: fail, deleteEvent: fail },
       sheets: { upsertRow: fail, readIds: fail, readAll: fail },
       serviceAccountEmail: null,
     };

@@ -2,6 +2,7 @@ import { DateTime } from 'luxon';
 import { describe, expect, it } from 'vitest';
 import { createAdminApp } from '../src/admin/server.js';
 import { BookingService } from '../src/booking/service.js';
+import { SyncWorker } from '../src/sync/worker.js';
 import { deleteClientData, getOrCreateConversation, updateConversation } from '../src/db/repos.js';
 import type { SessionManager } from '../src/whatsapp/manager.js';
 import { fakeGoogle } from './fakes.js';
@@ -11,8 +12,12 @@ async function setup() {
   const tenant = exampleTenant({ google: { calendar_id: 'cal', spreadsheet_id: 'sheet', pestana: 'Citas' } });
   const db = await testDb(tenant);
   const g = fakeGoogle();
-  const booking = new BookingService(db, g.google, () =>
-    DateTime.fromISO('2026-10-27T08:00', { zone: 'Europe/Madrid' }),
+  const worker = new SyncWorker(db, g.google);
+  const booking = new BookingService(
+    db,
+    g.google,
+    () => DateTime.fromISO('2026-10-27T08:00', { zone: 'Europe/Madrid' }),
+    () => worker.runOnce(),
   );
   const synced: string[] = [];
   const notified: { phone: string; text: string }[] = [];
@@ -41,6 +46,7 @@ async function setup() {
     booking,
     llm,
     sessions,
+    sync: worker,
     user: 'admin',
     password: 'secreto123',
     model: 'qwen',

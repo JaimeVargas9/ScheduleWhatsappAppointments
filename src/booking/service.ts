@@ -20,6 +20,7 @@ import {
   type Resource,
   type SlotContext,
 } from '../scheduling/slots.js';
+import { enqueueSync } from '../sync/outbox.js';
 import { projectToCalendar, projectToSheets } from '../sync/project.js';
 import type { Profesional, Servicio, TenantConfig, Ubicacion } from '../tenants/schema.js';
 import { ConflictError, NotFoundError } from '../util/errors.js';
@@ -60,6 +61,8 @@ export class BookingService {
     private db: Db,
     private google: Google,
     private clock: Clock = () => DateTime.now(),
+    // Runs after every committed change; in production it wakes the sync worker up.
+    private afterCommit: () => unknown = () => undefined,
   ) {}
 
   now(tenant: TenantConfig): DateTime {
@@ -164,23 +167,6 @@ export class BookingService {
     return current;
   }
 
-  private async project(tenant: TenantConfig, cita: Appointment): Promise<void> {
-    for (const [target, run] of [
-      ['calendar', projectToCalendar],
-      ['sheets', projectToSheets],
-    ] as const) {
-      try {
-        await run(this.db, this.google, tenant, cita);
-      } catch (e) {
-        log.error({ err: (e as Error).message, cita: cita.code, target }, 'No se pudo actualizar Google');
-        await addLog(this.db, 'error', `${target}_error`, tenant.id, {
-          cita: cita.code,
-          error: (e as Error).message,
-        });
-      }
-    }
-  }
-
   async create(
     tenant: TenantConfig,
     input: SlotRequest & { phone: string; clientName: string; start: DateTime; notes?: string },
@@ -224,10 +210,11 @@ export class BookingService {
         cancelledAt: null,
       };
       await insertAppointment(tx, cita);
+      await enqueueSync(tx, tenant, cita, 'create');
       await addLog(tx, 'info', 'cita_creada', tenant.id, { id: cita.code, inicio: cita.start });
       return { creada: true, cita };
     });
-    if (result.creada) await this.project(tenant, result.cita);
+    if (result.creada) await this.afterCommit();
     return result;
   }
 
@@ -236,10 +223,12 @@ export class BookingService {
       const current = await this.fresh(tx, cita);
       const patch = { status: 'cancelada' as const, pendingConfirmation: false, cancelledAt: this.iso() };
       await updateAppointment(tx, current, patch);
+      const updated = { ...current, ...patch, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'cancel');
       await addLog(tx, 'info', 'cita_cancelada', tenant.id, { id: cita.code });
-      return { ...current, ...patch, version: current.version + 1 };
+      return updated;
     });
-    await this.project(tenant, updated);
+    await this.afterCommit();
     return updated;
   }
 
@@ -269,19 +258,13 @@ export class BookingService {
         pendingConfirmation: !!opts.byBusiness,
       };
       await updateAppointment(tx, current, patch);
-      await addLog(
-        tx,
-        'info',
-        opts.byBusiness ? 'cita_cambiada_por_negocio' : 'cita_reprogramada',
-        tenant.id,
-        {
-          id: cita.code,
-          inicio: patch.start,
-        },
-      );
-      return { creada: true, cita: { ...current, ...patch, version: current.version + 1 } };
+      const updated = { ...current, ...patch, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
+      const event = opts.byBusiness ? 'cita_cambiada_por_negocio' : 'cita_reprogramada';
+      await addLog(tx, 'info', event, tenant.id, { id: cita.code, inicio: patch.start });
+      return { creada: true, cita: updated };
     });
-    if (result.creada) await this.project(tenant, result.cita);
+    if (result.creada) await this.afterCommit();
     return result;
   }
 
@@ -293,11 +276,13 @@ export class BookingService {
     const updated = await this.locked(tenant.id, async (tx) => {
       const current = await this.fresh(tx, cita);
       await updateAppointment(tx, current, { pendingConfirmation: false });
+      const updated = { ...current, pendingConfirmation: false, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
       if (opts.byClient)
         await addLog(tx, 'info', 'cita_confirmada_por_cliente', tenant.id, { id: cita.code });
-      return { ...current, pendingConfirmation: false, version: current.version + 1 };
+      return updated;
     });
-    await this.project(tenant, updated);
+    await this.afterCommit();
     return updated;
   }
 

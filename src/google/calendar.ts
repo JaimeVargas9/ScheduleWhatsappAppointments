@@ -10,7 +10,14 @@ export type EventInput = {
   timeZone: string;
 };
 
-export type CalendarEvent = { id: string; summary: string; start: string; end: string; transparent: boolean };
+export type CalendarEvent = {
+  id: string;
+  summary: string;
+  description: string;
+  start: string;
+  end: string;
+  transparent: boolean;
+};
 
 export interface CalendarClient {
   freeBusy(calendarIds: string[], from: Date, to: Date): Promise<Record<string, Busy[]>>;
@@ -22,6 +29,7 @@ export interface CalendarClient {
     ev: Partial<EventInput> & { cancelled?: boolean },
   ): Promise<void>;
   listEvents(calendarId: string, from: Date, to: Date): Promise<CalendarEvent[]>;
+  deleteEvent(calendarId: string, eventId: string): Promise<void>;
 }
 
 export type CalendarApi = Pick<calendar_v3.Calendar, 'events' | 'freebusy'>;
@@ -86,6 +94,8 @@ export function googleCalendar(api: CalendarApi): CalendarClient {
           ...(ev.location !== undefined && { location: ev.location }),
           ...(ev.description !== undefined && { description: ev.description }),
           ...(ev.cancelled !== undefined && { transparency: ev.cancelled ? 'transparent' : 'opaque' }),
+          // A patch also brings back an event someone deleted by hand: MySQL is the truth.
+          status: 'confirmed',
           ...times(ev),
         },
       });
@@ -105,10 +115,19 @@ export function googleCalendar(api: CalendarApi): CalendarClient {
         .map((e) => ({
           id: e.id!,
           summary: e.summary ?? '(sin título)',
+          description: e.description ?? '',
           start: e.start?.dateTime ?? e.start?.date ?? '',
           end: e.end?.dateTime ?? e.end?.date ?? '',
           transparent: e.transparency === 'transparent',
         }));
+    },
+
+    async deleteEvent(calendarId, eventId) {
+      try {
+        await api.events.delete({ calendarId, eventId });
+      } catch (e) {
+        if (status(e) !== 404 && status(e) !== 410) throw e;
+      }
     },
   };
 }

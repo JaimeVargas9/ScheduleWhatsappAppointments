@@ -7,6 +7,7 @@ import { getTenant, listTenants } from './db/repos.js';
 import { createGoogle } from './google/index.js';
 import { log } from './util/log.js';
 import { randomHumanDelay } from './whatsapp/inbound.js';
+import { SyncWorker } from './sync/worker.js';
 import { SessionManager } from './whatsapp/manager.js';
 
 const config = env();
@@ -15,7 +16,8 @@ log.level = config.LOG_LEVEL;
 const db = await openDb(dbConfig(config));
 const google = createGoogle(config.GOOGLE_SERVICE_ACCOUNT_KEY_FILE);
 const llm = new OllamaProvider(config.OLLAMA_URL, config.OLLAMA_MODEL);
-const booking = new BookingService(db, google);
+const sync = new SyncWorker(db, google);
+const booking = new BookingService(db, google, undefined, () => sync.kick());
 
 const ollama = await llm.check();
 if (ollama.ok) log.info(ollama.message);
@@ -24,7 +26,7 @@ else log.warn(`⚠️  ${ollama.message}`);
 if (google.serviceAccountEmail) log.info(`Google: cuenta de servicio ${google.serviceAccountEmail}`);
 else
   log.warn(
-    `⚠️  Google sin configurar: falta ${config.GOOGLE_SERVICE_ACCOUNT_KEY_FILE}. Las citas se guardarán solo en local.`,
+    `⚠️  Google sin configurar: falta ${config.GOOGLE_SERVICE_ACCOUNT_KEY_FILE}. Las citas se guardan en MySQL y sus cambios quedan en cola; se reflejarán en Calendar y Sheets cuando configures la clave (usa "Resincronizar" en el panel si hace falta).`,
   );
 
 const sessions = new SessionManager({
@@ -45,6 +47,7 @@ startAdmin(
     booking,
     llm,
     sessions,
+    sync,
     user: config.ADMIN_USER,
     password: config.ADMIN_PASSWORD,
     model: config.OLLAMA_MODEL,
@@ -56,6 +59,7 @@ log.info(`Panel de control: http://localhost:${config.PORT}`);
 const tenants = await listTenants(db);
 if (!tenants.length) log.warn('No hay negocios. Ejecuta "npm run seed" o crea uno desde el panel.');
 await sessions.sync(tenants);
+sync.start();
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {

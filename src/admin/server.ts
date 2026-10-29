@@ -27,7 +27,10 @@ import {
 } from '../db/repos.js';
 import type { Google } from '../google/index.js';
 import { SHEET_HEADER } from '../google/sheets.js';
+import { retryFailed, syncCounts, syncStates } from '../sync/outbox.js';
 import { sheetRow } from '../sync/project.js';
+import { reconcile } from '../sync/reconcile.js';
+import type { SyncWorker } from '../sync/worker.js';
 import { parseTenantConfig, type TenantConfig } from '../tenants/schema.js';
 import { log } from '../util/log.js';
 import type { SessionManager } from '../whatsapp/manager.js';
@@ -38,6 +41,7 @@ export type AdminDeps = {
   booking: BookingService;
   llm: LLMProvider;
   sessions: SessionManager;
+  sync: Pick<SyncWorker, 'kick'>;
   user: string;
   password: string;
   model: string;
@@ -136,6 +140,7 @@ export function createAdminApp(deps: AdminDeps) {
           zona_horaria: t.zona_horaria,
           pendientes: t.pendientes,
           google: { calendar: !!t.google.calendar_id, sheet: !!t.google.spreadsheet_id },
+          sync: await syncCounts(db, t.id),
           whatsapp: await sessions.status(t.id),
           hoy: today,
           proximas: week.filter((a) => a.start >= now.toUTC().toISO()!).slice(0, 8),
@@ -188,13 +193,17 @@ export function createAdminApp(deps: AdminDeps) {
     const start = new Date(c.req.query('start') ?? Date.now());
     const end = new Date(c.req.query('end') ?? Date.now() + 7 * 864e5);
     const appts = await appointmentsInRange(db, t.id, start.toISOString(), end.toISOString());
+    const states = await syncStates(
+      db,
+      appts.map((a) => a.id),
+    );
     const events: unknown[] = appts.map((a) => ({
       id: a.id,
       title: `${a.clientName} · ${a.serviceName}`,
       start: a.start,
       end: a.end,
       classNames: [a.pendingConfirmation ? 'ev-pendiente' : `ev-${a.status}`],
-      extendedProps: { kind: 'cita', ...a },
+      extendedProps: { kind: 'cita', ...a, sync: states.get(a.id) ?? 'sincronizada' },
     }));
     let warning: string | null = null;
     if (t.google.calendar_id) {
@@ -300,6 +309,23 @@ export function createAdminApp(deps: AdminDeps) {
         warning: `No se pudo leer Google Sheets: ${(e as Error).message}`,
       });
     }
+  });
+
+  app.get('/api/tenants/:id/sync', async (c) => {
+    const t = await tenantOr404(c);
+    return c.json(await syncCounts(db, t.id));
+  });
+
+  // "Resincronizar": retries failed jobs and makes Calendar and Sheets match MySQL again.
+  app.post('/api/tenants/:id/sync/reconcile', async (c) => {
+    const t = await tenantOr404(c);
+    const { dryRun } = z
+      .object({ dryRun: z.boolean().default(false) })
+      .parse(await c.req.json().catch(() => ({})));
+    const reintentados = dryRun ? 0 : await retryFailed(db, t.id);
+    const report = await reconcile(db, google, t, { dryRun });
+    deps.sync.kick();
+    return c.json({ ...report, reintentados });
   });
 
   app.get('/api/tenants/:id/conversations', async (c) =>
