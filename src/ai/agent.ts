@@ -63,17 +63,20 @@ export async function runAgent(
 ): Promise<string> {
   const { db, llm, booking } = deps;
   const { tenant, conversationId, phone } = input;
-  addMessage(db, { conversationId, role: 'user', content: input.text });
+  await addMessage(db, { conversationId, role: 'user', content: input.text });
 
-  const conv = getConversation(db, conversationId)!;
+  const conv = (await getConversation(db, conversationId))!;
   const now = booking.now(tenant);
   const system = buildSystemPrompt(tenant, {
     now,
     clientName: conv.clientName,
     phone,
-    citas: upcomingAppointmentsByPhone(db, tenant.id, phone, now.toUTC().toISO()!),
+    citas: await upcomingAppointmentsByPhone(db, tenant.id, phone, now.toUTC().toISO()!),
   });
-  const history = recentHistory(messagesAfter(db, conversationId, conv.summarizedUpTo), deps.historyMessages);
+  const history = recentHistory(
+    await messagesAfter(db, conversationId, conv.summarizedUpTo),
+    deps.historyMessages,
+  );
   const messages: ChatMessage[] = [
     {
       role: 'system',
@@ -108,10 +111,15 @@ export async function runAgent(
         continue;
       }
       const content = disclose(problem ? ASK_AGAIN : toWhatsApp(reply.content, now) || FALLBACK);
-      addMessage(db, { conversationId, role: 'assistant', content });
+      await addMessage(db, { conversationId, role: 'assistant', content });
       return content;
     }
-    addMessage(db, { conversationId, role: 'assistant', content: reply.content, toolCalls: reply.toolCalls });
+    await addMessage(db, {
+      conversationId,
+      role: 'assistant',
+      content: reply.content,
+      toolCalls: reply.toolCalls,
+    });
     messages.push({
       role: 'assistant',
       content: reply.content,
@@ -119,20 +127,20 @@ export async function runAgent(
     });
     for (const call of reply.toolCalls) {
       const result = await runTool(call.name, call.arguments, ctx);
-      addMessage(db, { conversationId, role: 'tool', content: result, toolName: call.name });
+      await addMessage(db, { conversationId, role: 'tool', content: result, toolName: call.name });
       messages.push({ role: 'tool', content: result, tool_name: call.name });
     }
   }
   const fallback = disclose(FALLBACK);
-  addMessage(db, { conversationId, role: 'assistant', content: fallback });
+  await addMessage(db, { conversationId, role: 'assistant', content: fallback });
   await input.handoff('El asistente no consiguió completar la respuesta tras varios intentos.');
   return fallback;
 }
 
 export async function summarizeIfNeeded(deps: AgentDeps, conversationId: number): Promise<void> {
-  const conv = getConversation(deps.db, conversationId);
+  const conv = await getConversation(deps.db, conversationId);
   if (!conv) return;
-  const pending = messagesAfter(deps.db, conversationId, conv.summarizedUpTo);
+  const pending = await messagesAfter(deps.db, conversationId, conv.summarizedUpTo);
   if (pending.length <= deps.historyMessages * 2) return;
   const old = pending.slice(0, pending.length - deps.historyMessages).filter((m) => m.role !== 'tool');
   const transcript = old
@@ -146,7 +154,7 @@ export async function summarizeIfNeeded(deps: AgentDeps, conversationId: number)
     },
     { role: 'user', content: `${conv.summary ? `Resumen previo: ${conv.summary}\n\n` : ''}${transcript}` },
   ]);
-  updateConversation(deps.db, conversationId, {
+  await updateConversation(deps.db, conversationId, {
     summary: reply.content,
     summarizedUpTo: pending[pending.length - deps.historyMessages - 1]!.id,
   });

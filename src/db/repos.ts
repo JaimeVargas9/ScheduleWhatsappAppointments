@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, gt, gte, lt, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, isNull, lt, ne, sql } from 'drizzle-orm';
 import type { TenantConfig } from '../tenants/schema.js';
-import type { Db } from './client.js';
+import { ConflictError } from '../util/errors.js';
+import type { Executor } from './client.js';
 import {
   appointments,
   conversations,
@@ -13,52 +14,56 @@ import {
   type ToolCall,
 } from './schema.js';
 
-const nowIso = () => new Date().toISOString();
+export const nowIso = () => new Date().toISOString();
 
-export function listTenants(db: Db): TenantConfig[] {
-  return db
+type Affected = [{ affectedRows: number }, ...unknown[]];
+
+export async function listTenants(db: Executor): Promise<TenantConfig[]> {
+  const rows = await db.select().from(tenants).where(isNull(tenants.deletedAt)).orderBy(asc(tenants.id));
+  return rows.map((t) => t.config);
+}
+
+export async function getTenant(db: Executor, id: string): Promise<TenantConfig | undefined> {
+  const [row] = await db
     .select()
     .from(tenants)
-    .orderBy(asc(tenants.id))
-    .all()
-    .map((t) => t.config);
+    .where(and(eq(tenants.id, id), isNull(tenants.deletedAt)));
+  return row?.config;
 }
 
-export function getTenant(db: Db, id: string): TenantConfig | undefined {
-  return db.select().from(tenants).where(eq(tenants.id, id)).get()?.config;
+export async function tenantExists(db: Executor, id: string): Promise<boolean> {
+  const [row] = await db.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, id));
+  return !!row;
 }
 
-export function saveTenant(db: Db, config: TenantConfig): void {
-  db.insert(tenants)
+export async function saveTenant(db: Executor, config: TenantConfig): Promise<void> {
+  await db
+    .insert(tenants)
     .values({ id: config.id, config })
-    .onConflictDoUpdate({ target: tenants.id, set: { config, updatedAt: nowIso() } })
-    .run();
+    .onDuplicateKeyUpdate({ set: { config, updatedAt: nowIso() } });
 }
 
-export function getOrCreateConversation(db: Db, tenantId: string, phone: string, jid: string) {
-  db.insert(conversations).values({ tenantId, phone, jid }).onConflictDoNothing().run();
-  const conv = db
-    .select()
-    .from(conversations)
-    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))
-    .get()!;
-  if (conv.jid !== jid) db.update(conversations).set({ jid }).where(eq(conversations.id, conv.id)).run();
+export async function getOrCreateConversation(db: Executor, tenantId: string, phone: string, jid: string) {
+  await db.insert(conversations).ignore().values({ tenantId, phone, jid, summary: '' });
+  const conv = (await findConversation(db, tenantId, phone))!;
+  if (conv.jid !== jid) await db.update(conversations).set({ jid }).where(eq(conversations.id, conv.id));
   return { ...conv, jid };
 }
 
-export function findConversation(db: Db, tenantId: string, phone: string) {
-  return db
+export async function findConversation(db: Executor, tenantId: string, phone: string) {
+  const [conv] = await db
     .select()
     .from(conversations)
-    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))
-    .get();
+    .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)));
+  return conv;
 }
 
-export function getConversation(db: Db, id: number) {
-  return db.select().from(conversations).where(eq(conversations.id, id)).get();
+export async function getConversation(db: Executor, id: number) {
+  const [conv] = await db.select().from(conversations).where(eq(conversations.id, id));
+  return conv;
 }
 
-export function listConversations(db: Db, tenantId: string) {
+export function listConversations(db: Executor, tenantId: string) {
   return db
     .select({
       id: conversations.id,
@@ -67,16 +72,17 @@ export function listConversations(db: Db, tenantId: string) {
       handoff: conversations.handoff,
       handoffReason: conversations.handoffReason,
       updatedAt: conversations.updatedAt,
-      lastMessage: sql<string>`(select content from messages m where m.conversation_id = ${conversations.id} and m.role != 'tool' order by m.id desc limit 1)`,
+      lastMessage: sql<
+        string | null
+      >`(select m.content from messages m where m.conversation_id = ${conversations.id} and m.role <> 'tool' order by m.id desc limit 1)`,
     })
     .from(conversations)
     .where(eq(conversations.tenantId, tenantId))
-    .orderBy(desc(conversations.updatedAt))
-    .all();
+    .orderBy(desc(conversations.updatedAt));
 }
 
-export function updateConversation(
-  db: Db,
+export async function updateConversation(
+  db: Executor,
   id: number,
   patch: Partial<{
     clientName: string;
@@ -85,16 +91,17 @@ export function updateConversation(
     handoff: boolean;
     handoffReason: string | null;
     handoffAt: string | null;
+    privacyInformedAt: string;
   }>,
-): void {
-  db.update(conversations)
+): Promise<void> {
+  await db
+    .update(conversations)
     .set({ ...patch, updatedAt: nowIso() })
-    .where(eq(conversations.id, id))
-    .run();
+    .where(eq(conversations.id, id));
 }
 
-export function addMessage(
-  db: Db,
+export async function addMessage(
+  db: Executor,
   m: {
     conversationId: number;
     role: 'user' | 'assistant' | 'tool';
@@ -102,77 +109,84 @@ export function addMessage(
     toolCalls?: ToolCall[];
     toolName?: string;
   },
-): number {
-  const id = db
+): Promise<number> {
+  const [row] = await db
     .insert(messages)
     .values({ ...m, toolCalls: m.toolCalls ?? null, toolName: m.toolName ?? null })
-    .returning({ id: messages.id })
-    .get().id;
-  db.update(conversations).set({ updatedAt: nowIso() }).where(eq(conversations.id, m.conversationId)).run();
-  return id;
+    .$returningId();
+  await db.update(conversations).set({ updatedAt: nowIso() }).where(eq(conversations.id, m.conversationId));
+  return row!.id;
 }
 
-export function messagesAfter(db: Db, conversationId: number, afterId: number) {
+export function messagesAfter(db: Executor, conversationId: number, afterId: number) {
   return db
     .select()
     .from(messages)
     .where(and(eq(messages.conversationId, conversationId), gt(messages.id, afterId)))
-    .orderBy(asc(messages.id))
-    .all();
+    .orderBy(asc(messages.id));
 }
 
-export function userMessagesText(db: Db, conversationId: number): string {
-  return db
+export async function userMessagesText(db: Executor, conversationId: number): Promise<string> {
+  const rows = await db
     .select({ content: messages.content })
     .from(messages)
     .where(and(eq(messages.conversationId, conversationId), eq(messages.role, 'user')))
-    .all()
-    .map((m) => m.content)
-    .join('\n');
+    .orderBy(asc(messages.id));
+  return rows.map((m) => m.content).join('\n');
 }
 
-export function markProcessed(db: Db, tenantId: string, messageId: string): boolean {
-  return (
-    db.insert(processedMessages).values({ tenantId, messageId }).onConflictDoNothing().run().changes === 1
-  );
+export async function markProcessed(db: Executor, tenantId: string, messageId: string): Promise<boolean> {
+  const res = (await db.insert(processedMessages).ignore().values({ tenantId, messageId })) as Affected;
+  return res[0].affectedRows === 1;
 }
 
-export function rememberSent(db: Db, tenantId: string, messageId: string): void {
-  db.insert(sentMessages).values({ tenantId, messageId }).onConflictDoNothing().run();
+export async function rememberSent(db: Executor, tenantId: string, messageId: string): Promise<void> {
+  await db.insert(sentMessages).ignore().values({ tenantId, messageId });
 }
 
-export function wasSentByBot(db: Db, tenantId: string, messageId: string): boolean {
-  return !!db
-    .select()
+export async function wasSentByBot(db: Executor, tenantId: string, messageId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: sentMessages.messageId })
     .from(sentMessages)
-    .where(and(eq(sentMessages.tenantId, tenantId), eq(sentMessages.messageId, messageId)))
-    .get();
+    .where(and(eq(sentMessages.tenantId, tenantId), eq(sentMessages.messageId, messageId)));
+  return !!row;
 }
 
-export function insertAppointment(db: Db, a: typeof appointments.$inferInsert): void {
-  db.insert(appointments).values(a).run();
+export async function insertAppointment(db: Executor, a: typeof appointments.$inferInsert): Promise<void> {
+  await db.insert(appointments).values(a);
 }
 
-export function updateAppointment(
-  db: Db,
-  id: string,
+// Optimistic concurrency: the update only applies to the version that was read.
+export async function updateAppointment(
+  db: Executor,
+  cita: Pick<Appointment, 'id' | 'version'>,
   patch: Partial<typeof appointments.$inferInsert>,
-): void {
-  db.update(appointments)
-    .set({ ...patch, updatedAt: nowIso() })
-    .where(eq(appointments.id, id))
-    .run();
+): Promise<void> {
+  const res = (await db
+    .update(appointments)
+    .set({ ...patch, version: cita.version + 1, updatedAt: nowIso() })
+    .where(and(eq(appointments.id, cita.id), eq(appointments.version, cita.version)))) as Affected;
+  if (res[0].affectedRows !== 1)
+    throw new ConflictError('La cita ha cambiado mientras la editabas. Vuelve a cargarla.');
 }
 
-export function getAppointment(db: Db, tenantId: string, id: string): Appointment | undefined {
-  return db
+export async function getAppointment(db: Executor, tenantId: string, id: string) {
+  const [row] = await db
     .select()
     .from(appointments)
-    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.id, id)))
-    .get();
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.id, id)));
+  return row;
 }
 
-export function upcomingAppointmentsByPhone(db: Db, tenantId: string, phone: string, fromIso: string) {
+export async function getAppointmentByCode(db: Executor, tenantId: string, code: string) {
+  const [row] = await db
+    .select()
+    .from(appointments)
+    .where(and(eq(appointments.tenantId, tenantId), eq(appointments.code, code)));
+  return row;
+}
+
+export function upcomingAppointmentsByPhone(db: Executor, tenantId: string, phone: string, fromIso: string) {
   return db
     .select()
     .from(appointments)
@@ -184,12 +198,11 @@ export function upcomingAppointmentsByPhone(db: Db, tenantId: string, phone: str
         gte(appointments.end, fromIso),
       ),
     )
-    .orderBy(asc(appointments.start))
-    .all();
+    .orderBy(asc(appointments.start));
 }
 
 export function appointmentsInRange(
-  db: Db,
+  db: Executor,
   tenantId: string,
   fromIso: string,
   toIso: string,
@@ -206,42 +219,44 @@ export function appointmentsInRange(
         includeCancelled ? undefined : ne(appointments.status, 'cancelada'),
       ),
     )
-    .orderBy(asc(appointments.start))
-    .all();
+    .orderBy(asc(appointments.start));
 }
 
-export function addLog(
-  db: Db,
+export function allAppointments(db: Executor, tenantId: string) {
+  return db
+    .select()
+    .from(appointments)
+    .where(eq(appointments.tenantId, tenantId))
+    .orderBy(asc(appointments.start));
+}
+
+export async function addLog(
+  db: Executor,
   level: 'info' | 'warn' | 'error',
   event: string,
   tenantId: string | null = null,
   data: Record<string, unknown> | null = null,
-): void {
-  db.insert(logs).values({ level, event, tenantId, data }).run();
+): Promise<void> {
+  await db.insert(logs).values({ level, event, tenantId, data });
 }
 
-export function listLogs(db: Db, tenantId: string | null, limit = 200) {
+export function listLogs(db: Executor, tenantId: string | null, limit = 200) {
   return db
     .select()
     .from(logs)
     .where(tenantId ? eq(logs.tenantId, tenantId) : undefined)
     .orderBy(desc(logs.id))
-    .limit(limit)
-    .all();
+    .limit(limit);
 }
 
-export function deleteClientData(db: Db, tenantId: string, phone: string) {
-  return db.transaction((tx) => {
-    const appts = tx
-      .delete(appointments)
-      .where(and(eq(appointments.tenantId, tenantId), eq(appointments.phone, phone)))
-      .returning()
-      .all();
-    const convs = tx
+export async function deleteClientData(db: Executor, tenantId: string, phone: string) {
+  return db.transaction(async (tx) => {
+    const byPhone = and(eq(appointments.tenantId, tenantId), eq(appointments.phone, phone));
+    const appts = await tx.select().from(appointments).where(byPhone);
+    await tx.delete(appointments).where(byPhone);
+    const res = (await tx
       .delete(conversations)
-      .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))
-      .returning({ id: conversations.id })
-      .all();
-    return { appointments: appts, conversations: convs.length };
+      .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))) as Affected;
+    return { appointments: appts, conversations: res[0].affectedRows };
   });
 }

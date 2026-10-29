@@ -18,8 +18,10 @@ export const SHEET_HEADER = [
 export type SheetTarget = { spreadsheetId: string; tab: string };
 
 export interface SheetsClient {
-  appendRow(target: SheetTarget, row: string[]): Promise<void>;
-  updateRow(target: SheetTarget, id: string, row: string[]): Promise<void>;
+  // Overwrites the row whose column A is `id`, or writes it in the first free row.
+  upsertRow(target: SheetTarget, id: string, row: string[]): Promise<void>;
+  // Every value in column A (row 1 is the header); null if the tab does not exist yet.
+  readIds(target: SheetTarget): Promise<string[] | null>;
   readAll(target: SheetTarget): Promise<string[][]>;
 }
 
@@ -76,35 +78,45 @@ export function googleSheets(api: SheetsApi): SheetsClient {
     }
   }
 
+  async function readIds(t: SheetTarget): Promise<string[] | null> {
+    try {
+      const res = await api.spreadsheets.values.get({
+        spreadsheetId: t.spreadsheetId,
+        range: range(t.tab, 'A:A'),
+      });
+      return ((res.data.values ?? []) as string[][]).map((r) => r[0] ?? '');
+    } catch (e) {
+      if (isMissingTab(e)) return null;
+      throw e;
+    }
+  }
+
+  async function write(t: SheetTarget, rowNumber: number, values: string[][]) {
+    await api.spreadsheets.values.update({
+      spreadsheetId: t.spreadsheetId,
+      range: range(t.tab, `A${rowNumber}`),
+      valueInputOption: 'RAW',
+      requestBody: { values },
+    });
+  }
+
   return {
     readAll,
+    readIds,
 
-    // Writes into the first free row instead of inserting one: inserted rows shift formulas that point at the tab.
-    async appendRow(t, row) {
-      const existing = await readAll(t);
-      const values = existing.length === 0 ? [SHEET_HEADER, row] : [row];
-      await ensureTab(t, existing.length + values.length);
-      await api.spreadsheets.values.update({
-        spreadsheetId: t.spreadsheetId,
-        range: range(t.tab, `A${existing.length + 1}`),
-        valueInputOption: 'RAW',
-        requestBody: { values },
-      });
-    },
-
-    async updateRow(t, id, row) {
-      const rows = await readAll(t);
-      const index = rows.findIndex((r) => r[0] === id);
-      if (index < 0) {
-        await this.appendRow(t, row);
+    // Looks the id up in column A only (REN-02) and writes into the first free row instead of
+    // inserting one: inserted rows shift formulas that point at the tab.
+    async upsertRow(t, id, row) {
+      const ids = await readIds(t);
+      if (!ids?.length) {
+        await ensureTab(t, 2);
+        await write(t, 1, [SHEET_HEADER, row]);
         return;
       }
-      await api.spreadsheets.values.update({
-        spreadsheetId: t.spreadsheetId,
-        range: range(t.tab, `A${index + 1}`),
-        valueInputOption: 'RAW',
-        requestBody: { values: [row] },
-      });
+      const index = ids.indexOf(id);
+      if (index > 0) return write(t, index + 1, [row]);
+      await ensureTab(t, ids.length + 1);
+      await write(t, ids.length + 1, [row]);
     },
   };
 }

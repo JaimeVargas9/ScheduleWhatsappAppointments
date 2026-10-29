@@ -140,7 +140,7 @@ En `http://localhost:3000`, protegido con usuario y contraseña. Solo se puede a
 | WhatsApp   | [Baileys] 7 (multi-dispositivo, direcciones LID)                                      |
 | IA         | [Ollama] en local detrás de una interfaz `LLMProvider`; modelo por defecto `qwen3:8b` |
 | Agenda     | Google Calendar API y Google Sheets API con una cuenta de servicio gratuita           |
-| Datos      | SQLite con `better-sqlite3` y Drizzle ORM, con migraciones                            |
+| Datos      | MySQL 8 (mysql2 + Drizzle ORM), migraciones versionadas aplicadas al arrancar         |
 | Panel      | Hono, HTML y CSS propios, JavaScript sin framework y FullCalendar                     |
 | Validación | Zod para `.env`, la configuración de cada negocio y los argumentos de la IA           |
 | Calidad    | Vitest, ESLint y Prettier                                                             |

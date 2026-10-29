@@ -43,7 +43,7 @@ export async function sendTracked(
   text: string,
 ) {
   const id = t.newMessageId();
-  rememberSent(deps.db, tenantId, id);
+  await rememberSent(deps.db, tenantId, id);
   await t.sendText(jid, text, id);
 }
 
@@ -69,11 +69,11 @@ export async function notifyClient(
   }
   return runExclusive(`conv:${tenant.id}:${phone}`, async () => {
     const conv =
-      findConversation(deps.db, tenant.id, phone) ??
-      getOrCreateConversation(deps.db, tenant.id, phone, `${phone}@s.whatsapp.net`);
+      (await findConversation(deps.db, tenant.id, phone)) ??
+      (await getOrCreateConversation(deps.db, tenant.id, phone, `${phone}@s.whatsapp.net`));
     await sendTracked(deps, tenant.id, transport, conv.jid, text);
-    addMessage(deps.db, { conversationId: conv.id, role: 'assistant', content: text });
-    addLog(deps.db, 'info', 'cliente_avisado', tenant.id, { telefono: maskPhone(phone) });
+    await addMessage(deps.db, { conversationId: conv.id, role: 'assistant', content: text });
+    await addLog(deps.db, 'info', 'cliente_avisado', tenant.id, { telefono: maskPhone(phone) });
     return { sent: true } as const;
   });
 }
@@ -86,8 +86,8 @@ export async function handleInbound(
 ): Promise<Outcome> {
   const { db } = deps;
   if (msg.fromMe && !msg.selfChat) return 'propio';
-  if (msg.fromMe && wasSentByBot(db, tenant.id, msg.id)) return 'eco_del_bot';
-  if (!markProcessed(db, tenant.id, msg.id)) return 'duplicado';
+  if (msg.fromMe && (await wasSentByBot(db, tenant.id, msg.id))) return 'eco_del_bot';
+  if (!(await markProcessed(db, tenant.id, msg.id))) return 'duplicado';
   if (!tenant.activo) return 'inactivo';
 
   if (!isAllowed(deps, tenant, msg.phone)) {
@@ -95,24 +95,27 @@ export async function handleInbound(
       { tenant: tenant.id, from: maskPhone(msg.phone) },
       'Modo test: mensaje ignorado de un número no permitido',
     );
-    addLog(db, 'info', 'ignorado_modo_test', tenant.id, { telefono: maskPhone(msg.phone) });
+    await addLog(db, 'info', 'ignorado_modo_test', tenant.id, { telefono: maskPhone(msg.phone) });
     return 'no_permitido';
   }
 
   return runExclusive(`conv:${tenant.id}:${msg.phone}`, async () => {
-    const conv = getOrCreateConversation(db, tenant.id, msg.phone, msg.chatJid);
+    const conv = await getOrCreateConversation(db, tenant.id, msg.phone, msg.chatJid);
     if (conv.handoff) {
-      addMessage(db, { conversationId: conv.id, role: 'user', content: msg.text });
+      await addMessage(db, { conversationId: conv.id, role: 'user', content: msg.text });
       return 'derivado';
     }
 
     const handoff = async (reason: string) => {
-      updateConversation(db, conv.id, {
+      await updateConversation(db, conv.id, {
         handoff: true,
         handoffReason: reason,
         handoffAt: new Date().toISOString(),
       });
-      addLog(db, 'warn', 'derivado_a_humano', tenant.id, { telefono: maskPhone(msg.phone), motivo: reason });
+      await addLog(db, 'warn', 'derivado_a_humano', tenant.id, {
+        telefono: maskPhone(msg.phone),
+        motivo: reason,
+      });
       const owner = tenant.responsable.telefono;
       if (!owner) {
         log.warn(
@@ -140,7 +143,7 @@ export async function handleInbound(
       return 'respondido';
     } catch (e) {
       log.error({ tenant: tenant.id, err: (e as Error).message }, 'Error procesando mensaje');
-      addLog(db, 'error', 'error_respuesta', tenant.id, { error: (e as Error).message });
+      await addLog(db, 'error', 'error_respuesta', tenant.id, { error: (e as Error).message });
       await sendTracked(deps, tenant.id, transport, msg.chatJid, SORRY).catch(() => undefined);
       return 'error';
     } finally {

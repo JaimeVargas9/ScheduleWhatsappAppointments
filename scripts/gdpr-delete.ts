@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { BookingService } from '../src/booking/service.js';
-import { env } from '../src/config/env.js';
-import { openDb } from '../src/db/client.js';
+import { dbConfig, env } from '../src/config/env.js';
+import { closeDb, openDb } from '../src/db/client.js';
 import { addLog, deleteClientData, getTenant } from '../src/db/repos.js';
 import { createGoogle } from '../src/google/index.js';
 import { maskPhone } from '../src/util/log.js';
@@ -14,25 +14,25 @@ if (!values.tenant || !phone) {
 }
 
 const config = env();
-const db = openDb(config.DATABASE_FILE);
-const tenant = getTenant(db, values.tenant);
+const db = await openDb(dbConfig(config));
+const tenant = await getTenant(db, values.tenant);
 if (!tenant) {
   console.error(`No existe el negocio "${values.tenant}".`);
   process.exit(1);
 }
 
 const booking = new BookingService(db, createGoogle(config.GOOGLE_SERVICE_ACCOUNT_KEY_FILE));
-const deleted = deleteClientData(db, tenant.id, phone);
+const deleted = await deleteClientData(db, tenant.id, phone);
 let googleErrors = 0;
 for (const cita of deleted.appointments) {
   try {
     await booking.anonymize(tenant, cita);
   } catch (e) {
     googleErrors++;
-    console.error(`No se pudo anonimizar en Google la cita ${cita.id}: ${(e as Error).message}`);
+    console.error(`No se pudo anonimizar en Google la cita ${cita.code}: ${(e as Error).message}`);
   }
 }
-addLog(db, 'info', 'gdpr_borrado', tenant.id, {
+await addLog(db, 'info', 'gdpr_borrado', tenant.id, {
   telefono: maskPhone(phone),
   citas: deleted.appointments.length,
 });
@@ -46,3 +46,4 @@ console.log(
     ? 'No había nada que anonimizar en Google.'
     : `En Google Calendar y Sheets se han anonimizado nombre y teléfono${googleErrors ? ` (con ${googleErrors} error(es))` : ''}.`,
 );
+await closeDb(db);

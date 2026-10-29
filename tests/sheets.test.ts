@@ -5,7 +5,12 @@ type Call = { range: string; values: string[][] };
 
 // Minimal stand-in for the Sheets REST API: one tab whose values can be read and overwritten.
 function fakeApi(opts: { rows?: string[][]; tabExists?: boolean; failReads?: Error[] } = {}) {
-  const state = { rows: opts.rows ?? [], tabExists: opts.tabExists ?? true, writes: [] as Call[] };
+  const state = {
+    rows: opts.rows ?? [],
+    tabExists: opts.tabExists ?? true,
+    writes: [] as Call[],
+    reads: [] as string[],
+  };
   const failReads = [...(opts.failReads ?? [])];
   const api = {
     spreadsheets: {
@@ -25,7 +30,9 @@ function fakeApi(opts: { rows?: string[][]; tabExists?: boolean; failReads?: Err
           const fail = failReads.shift();
           if (fail) throw fail;
           if (!state.tabExists) throw new Error(`Unable to parse range: ${range}`);
-          return { data: { values: state.rows } };
+          state.reads.push(range);
+          const values = range.endsWith('A:A') ? state.rows.map((r) => [r[0]]) : state.rows;
+          return { data: { values } };
         },
         update: async ({ range, requestBody }: { range: string; requestBody: { values: string[][] } }) => {
           state.writes.push({ range, values: requestBody.values });
@@ -48,29 +55,37 @@ describe('Google Sheets (SHE-01)', () => {
     const { api, state } = fakeApi({ tabExists: false });
     const sheets = googleSheets(api);
     expect(await sheets.readAll(target)).toEqual([]);
-    await sheets.appendRow(target, row('C-1'));
+    expect(await sheets.readIds(target)).toBeNull();
+    await sheets.upsertRow(target, 'C-1', row('C-1'));
     expect(state.rows).toEqual([SHEET_HEADER, row('C-1')]);
   });
 
   it('relanza un 429 en vez de escribir la cabecera encima de los datos', async () => {
     const { api, state } = fakeApi({ rows: [SHEET_HEADER, row('C-1')], failReads: [quota] });
     const sheets = googleSheets(api);
-    await expect(sheets.appendRow(target, row('C-2'))).rejects.toThrow(/Quota/);
+    await expect(sheets.upsertRow(target, 'C-2', row('C-2'))).rejects.toThrow(/Quota/);
     expect(state.writes).toEqual([]);
     expect(state.rows).toEqual([SHEET_HEADER, row('C-1')]);
   });
 
-  it('updateRow no degrada a appendRow ante un error transitorio', async () => {
+  it('upsertRow no escribe en la primera fila libre ante un error transitorio', async () => {
     const network = new Error('socket hang up');
     const { api, state } = fakeApi({ rows: [SHEET_HEADER, row('C-1')], failReads: [network] });
     const sheets = googleSheets(api);
-    await expect(sheets.updateRow(target, 'C-1', row('C-1'))).rejects.toThrow(/socket/);
+    await expect(sheets.upsertRow(target, 'C-1', row('C-1'))).rejects.toThrow(/socket/);
     expect(state.writes).toEqual([]);
   });
 
-  it('updateRow sobrescribe la fila de esa cita', async () => {
+  it('upsertRow sobrescribe la fila de esa cita leyendo solo la columna A (REN-02)', async () => {
     const { api, state } = fakeApi({ rows: [SHEET_HEADER, row('C-1'), row('C-2')] });
-    await googleSheets(api).updateRow(target, 'C-2', ['C-2', ...Array(11).fill('y')]);
+    await googleSheets(api).upsertRow(target, 'C-2', ['C-2', ...Array(11).fill('y')]);
+    expect(state.reads).toEqual(["'Citas'!A:A"]);
     expect(state.writes).toEqual([{ range: "'Citas'!A3", values: [['C-2', ...Array(11).fill('y')]] }]);
+  });
+
+  it('upsertRow añade una cita nueva en la primera fila libre', async () => {
+    const { api, state } = fakeApi({ rows: [SHEET_HEADER, row('C-1')] });
+    await googleSheets(api).upsertRow(target, 'C-9', row('C-9'));
+    expect(state.writes).toEqual([{ range: "'Citas'!A3", values: [row('C-9')] }]);
   });
 });

@@ -429,7 +429,7 @@ function openAppointment(a) {
       <dt>Teléfono</dt><dd><a href="https://wa.me/${esc(a.phone)}" target="_blank" rel="noopener">${esc(phone(a.phone))}</a></dd>
       ${a.notes ? `<dt>Notas</dt><dd>${esc(a.notes)}</dd>` : ''}
       <dt>Reservada</dt><dd>${esc(when(a.createdAt))}</dd>
-      <dt>Código</dt><dd class="mono">${esc(a.id)}</dd>
+      <dt>Código</dt><dd class="mono">${esc(a.code)}</dd>
     </dl>
     ${
       active

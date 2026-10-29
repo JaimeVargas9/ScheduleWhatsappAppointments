@@ -12,6 +12,7 @@ import type { BookingService } from '../booking/service.js';
 import type { Db } from '../db/client.js';
 import {
   addLog,
+  allAppointments,
   appointmentsInRange,
   getAppointment,
   getConversation,
@@ -21,10 +22,12 @@ import {
   listTenants,
   messagesAfter,
   saveTenant,
+  tenantExists,
   updateConversation,
 } from '../db/repos.js';
 import type { Google } from '../google/index.js';
 import { SHEET_HEADER } from '../google/sheets.js';
+import { sheetRow } from '../sync/project.js';
 import { parseTenantConfig, type TenantConfig } from '../tenants/schema.js';
 import { log } from '../util/log.js';
 import type { SessionManager } from '../whatsapp/manager.js';
@@ -91,8 +94,8 @@ export function createAdminApp(deps: AdminDeps) {
     return c.json({ error: message }, 400);
   });
 
-  const tenantOr404 = (c: Context): TenantConfig => {
-    const t = getTenant(db, c.req.param('id') ?? '');
+  const tenantOr404 = async (c: Context): Promise<TenantConfig> => {
+    const t = await getTenant(db, c.req.param('id') ?? '');
     if (!t) throw new Error('Negocio no encontrado');
     return t;
   };
@@ -111,9 +114,9 @@ export function createAdminApp(deps: AdminDeps) {
     const ollama = await deps.llm.check();
     const now = DateTime.now();
     const tenants = await Promise.all(
-      listTenants(db).map(async (t) => {
+      (await listTenants(db)).map(async (t) => {
         const local = now.setZone(t.zona_horaria);
-        const week = appointmentsInRange(
+        const week = await appointmentsInRange(
           db,
           t.id,
           local.startOf('day').toUTC().toISO()!,
@@ -123,7 +126,7 @@ export function createAdminApp(deps: AdminDeps) {
         const today = week.filter((a) =>
           DateTime.fromISO(a.start).setZone(t.zona_horaria).hasSame(local, 'day'),
         );
-        const convs = listConversations(db, t.id);
+        const convs = await listConversations(db, t.id);
         return {
           id: t.id,
           nombre: t.nombre,
@@ -152,39 +155,39 @@ export function createAdminApp(deps: AdminDeps) {
     });
   });
 
-  app.get('/api/tenants/:id', (c) => c.json(tenantOr404(c)));
+  app.get('/api/tenants/:id', async (c) => c.json(await tenantOr404(c)));
 
   app.post('/api/tenants', async (c) => {
     const config = parseTenantConfig(await c.req.json());
-    if (getTenant(db, config.id)) throw new Error(`Ya existe un negocio con id "${config.id}"`);
-    saveTenant(db, config);
+    if (await tenantExists(db, config.id)) throw new Error(`Ya existe un negocio con id "${config.id}"`);
+    await saveTenant(db, config);
     await sessions.sync([config]);
     return c.json(config, 201);
   });
 
   app.put('/api/tenants/:id', async (c) => {
-    const current = tenantOr404(c);
+    const current = await tenantOr404(c);
     const config = parseTenantConfig(await c.req.json());
     if (config.id !== current.id) throw new Error('No se puede cambiar el id de un negocio');
-    saveTenant(db, config);
+    await saveTenant(db, config);
     await sessions.sync([config]);
     return c.json(config);
   });
 
-  app.get('/api/tenants/:id/whatsapp', async (c) => c.json(await sessions.status(tenantOr404(c).id)));
+  app.get('/api/tenants/:id/whatsapp', async (c) => c.json(await sessions.status((await tenantOr404(c)).id)));
 
   app.post('/api/tenants/:id/whatsapp/relink', async (c) => {
-    const id = tenantOr404(c).id;
+    const id = (await tenantOr404(c)).id;
     await sessions.logout(id);
-    addLog(db, 'warn', 'whatsapp_desvinculado', id);
+    await addLog(db, 'warn', 'whatsapp_desvinculado', id);
     return c.json({ ok: true });
   });
 
   app.get('/api/tenants/:id/events', async (c) => {
-    const t = tenantOr404(c);
+    const t = await tenantOr404(c);
     const start = new Date(c.req.query('start') ?? Date.now());
     const end = new Date(c.req.query('end') ?? Date.now() + 7 * 864e5);
-    const appts = appointmentsInRange(db, t.id, start.toISOString(), end.toISOString());
+    const appts = await appointmentsInRange(db, t.id, start.toISOString(), end.toISOString());
     const events: unknown[] = appts.map((a) => ({
       id: a.id,
       title: `${a.clientName} · ${a.serviceName}`,
@@ -218,8 +221,8 @@ export function createAdminApp(deps: AdminDeps) {
     return c.json({ events, warning });
   });
 
-  const activeAppointment = (c: Context, t: TenantConfig) => {
-    const cita = getAppointment(db, t.id, c.req.param('aid') ?? '');
+  const activeAppointment = async (c: Context, t: TenantConfig) => {
+    const cita = await getAppointment(db, t.id, c.req.param('aid') ?? '');
     if (!cita) throw new Error('Cita no encontrada');
     if (cita.status === 'cancelada') throw new Error('La cita ya está cancelada');
     return cita;
@@ -230,8 +233,8 @@ export function createAdminApp(deps: AdminDeps) {
   });
 
   app.get('/api/tenants/:id/appointments/:aid/slots', async (c) => {
-    const t = tenantOr404(c);
-    const cita = activeAppointment(c, t);
+    const t = await tenantOr404(c);
+    const cita = await activeAppointment(c, t);
     const date = z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha no válida')
@@ -244,8 +247,8 @@ export function createAdminApp(deps: AdminDeps) {
   });
 
   app.post('/api/tenants/:id/appointments/:aid/cancel', async (c) => {
-    const t = tenantOr404(c);
-    const cita = activeAppointment(c, t);
+    const t = await tenantOr404(c);
+    const cita = await activeAppointment(c, t);
     const body = changeBody.parse(await c.req.json().catch(() => ({})));
     const updated = await booking.cancel(t, cita);
     const aviso = body.avisar
@@ -255,8 +258,8 @@ export function createAdminApp(deps: AdminDeps) {
   });
 
   app.post('/api/tenants/:id/appointments/:aid/reschedule', async (c) => {
-    const t = tenantOr404(c);
-    const cita = activeAppointment(c, t);
+    const t = await tenantOr404(c);
+    const cita = await activeAppointment(c, t);
     const body = changeBody
       .extend({ inicio: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, 'Fecha y hora no válidas') })
       .parse(await c.req.json());
@@ -271,15 +274,12 @@ export function createAdminApp(deps: AdminDeps) {
   });
 
   app.get('/api/tenants/:id/sheet', async (c) => {
-    const t = tenantOr404(c);
-    const local = () => [
-      SHEET_HEADER,
-      ...appointmentsInRange(db, t.id, '0000', '9999').map((a) => booking.sheetRow(t, a)),
-    ];
+    const t = await tenantOr404(c);
+    const local = async () => [SHEET_HEADER, ...(await allAppointments(db, t.id)).map((a) => sheetRow(t, a))];
     if (!t.google.spreadsheet_id) {
       return c.json({
         source: 'local',
-        rows: local(),
+        rows: await local(),
         url: null,
         warning:
           'Este negocio aún no tiene spreadsheet_id: se muestran las citas guardadas en local con el mismo formato.',
@@ -295,29 +295,31 @@ export function createAdminApp(deps: AdminDeps) {
     } catch (e) {
       return c.json({
         source: 'local',
-        rows: local(),
+        rows: await local(),
         url,
         warning: `No se pudo leer Google Sheets: ${(e as Error).message}`,
       });
     }
   });
 
-  app.get('/api/tenants/:id/conversations', (c) => c.json(listConversations(db, tenantOr404(c).id)));
+  app.get('/api/tenants/:id/conversations', async (c) =>
+    c.json(await listConversations(db, (await tenantOr404(c)).id)),
+  );
 
-  app.get('/api/conversations/:cid/messages', (c) => {
-    const conv = getConversation(db, Number(c.req.param('cid')));
+  app.get('/api/conversations/:cid/messages', async (c) => {
+    const conv = await getConversation(db, Number(c.req.param('cid')));
     if (!conv) throw new Error('Conversación no encontrada');
-    return c.json({ conversation: conv, messages: messagesAfter(db, conv.id, 0) });
+    return c.json({ conversation: conv, messages: await messagesAfter(db, conv.id, 0) });
   });
 
-  app.post('/api/conversations/:cid/reactivate', (c) => {
+  app.post('/api/conversations/:cid/reactivate', async (c) => {
     const id = Number(c.req.param('cid'));
-    if (!getConversation(db, id)) throw new Error('Conversación no encontrada');
-    updateConversation(db, id, { handoff: false, handoffReason: null, handoffAt: null });
+    if (!(await getConversation(db, id))) throw new Error('Conversación no encontrada');
+    await updateConversation(db, id, { handoff: false, handoffReason: null, handoffAt: null });
     return c.json({ ok: true });
   });
 
-  app.get('/api/logs', (c) => c.json(listLogs(db, c.req.query('tenant') || null)));
+  app.get('/api/logs', async (c) => c.json(await listLogs(db, c.req.query('tenant') || null)));
 
   app.use('/*', async (c, next) => {
     await next();

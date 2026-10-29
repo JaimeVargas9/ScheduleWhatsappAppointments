@@ -127,7 +127,7 @@ function textoCitas(tenant: TenantConfig, citas: Appointment[]): string {
     citas
       .map(
         (c) =>
-          `- ${c.id}: ${c.serviceName}, ${huecoTexto(DateTime.fromISO(c.start).setZone(tenant.zona_horaria))} (${c.locationName}), a nombre de ${c.clientName}${c.pendingConfirmation ? ' — PENDIENTE DE CONFIRMAR: el negocio la ha cambiado a esta fecha y espera la respuesta del cliente' : ''}`,
+          `- ${c.code}: ${c.serviceName}, ${huecoTexto(DateTime.fromISO(c.start).setZone(tenant.zona_horaria))} (${c.locationName}), a nombre de ${c.clientName}${c.pendingConfirmation ? ' — PENDIENTE DE CONFIRMAR: el negocio la ha cambiado a esta fecha y espera la respuesta del cliente' : ''}`,
       )
       .join('\n')
   );

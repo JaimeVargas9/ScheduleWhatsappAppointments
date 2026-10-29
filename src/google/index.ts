@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { auth } from '@googleapis/calendar';
+import { auth, calendar } from '@googleapis/calendar';
 import { sheets } from '@googleapis/sheets';
 import { googleCalendar, type CalendarClient } from './calendar.js';
 import { googleSheets, type SheetsClient } from './sheets.js';
@@ -22,7 +22,7 @@ export function createGoogle(keyFile: string): Google {
     const fail = notConfigured(keyFile);
     return {
       calendar: { freeBusy: fail, createEvent: fail, updateEvent: fail, listEvents: fail },
-      sheets: { appendRow: fail, updateRow: fail, readAll: fail },
+      sheets: { upsertRow: fail, readIds: fail, readAll: fail },
       serviceAccountEmail: null,
     };
   }
@@ -32,7 +32,7 @@ export function createGoogle(keyFile: string): Google {
     scopes: ['https://www.googleapis.com/auth/calendar', 'https://www.googleapis.com/auth/spreadsheets'],
   });
   return {
-    calendar: googleCalendar(authClient),
+    calendar: googleCalendar(calendar({ version: 'v3', auth: authClient })),
     sheets: googleSheets(sheets({ version: 'v4', auth: authClient })),
     serviceAccountEmail: key.client_email ?? null,
   };

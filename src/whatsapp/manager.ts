@@ -42,7 +42,10 @@ export class SessionManager {
   private sessions = new Map<string, Session>();
 
   constructor(
-    private deps: PipelineDeps & { sessionsDir: string; getTenant: (id: string) => TenantConfig | undefined },
+    private deps: PipelineDeps & {
+      sessionsDir: string;
+      getTenant: (id: string) => Promise<TenantConfig | undefined>;
+    },
   ) {}
 
   async sync(tenants: TenantConfig[]): Promise<void> {
@@ -76,7 +79,7 @@ export class SessionManager {
   }
 
   async notify(tenantId: string, phone: string, text: string): Promise<NotifyResult> {
-    const tenant = this.deps.getTenant(tenantId);
+    const tenant = await this.deps.getTenant(tenantId);
     if (!tenant) return { sent: false, reason: 'el negocio no existe' };
     const connected = this.sessions.get(tenantId)?.status === 'conectado';
     return notifyClient(this.deps, tenant, phone, text, connected ? this.transport(tenantId) : undefined);
@@ -145,7 +148,9 @@ export class SessionManager {
         s.connectedAt = Math.floor(Date.now() / 1000);
         s.own = { pn: userOf(sock.user?.id), lid: sock.user?.lid ? userOf(sock.user.lid) : null };
         log.info({ tenant: tenantId }, 'WhatsApp conectado');
-        addLog(this.deps.db, 'info', 'whatsapp_conectado', tenantId);
+        addLog(this.deps.db, 'info', 'whatsapp_conectado', tenantId).catch((e) =>
+          log.warn({ err: (e as Error).message }, 'No se pudo guardar el log'),
+        );
       }
       if (connection === 'close') {
         const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
@@ -158,7 +163,9 @@ export class SessionManager {
             { tenant: tenantId },
             '⚠️  La sesión de WhatsApp se ha cerrado o ha caducado. Vuelve a escanear el QR desde el panel.',
           );
-          addLog(this.deps.db, 'warn', 'whatsapp_sesion_cerrada', tenantId);
+          addLog(this.deps.db, 'warn', 'whatsapp_sesion_cerrada', tenantId).catch((e) =>
+            log.warn({ err: (e as Error).message }, 'No se pudo guardar el log'),
+          );
         } else {
           s.status = s.needsRescan ? 'sesion_cerrada' : 'desconectado';
         }
@@ -180,7 +187,7 @@ export class SessionManager {
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       for (const m of messages) {
         if (!s.own) continue;
-        const tenant = this.deps.getTenant(tenantId);
+        const tenant = await this.deps.getTenant(tenantId);
         if (!tenant) continue;
         const n = await normalizeMessage(m, s.own, {
           type,

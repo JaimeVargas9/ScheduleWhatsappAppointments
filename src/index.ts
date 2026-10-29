@@ -1,7 +1,7 @@
 import { startAdmin } from './admin/server.js';
 import { OllamaProvider } from './ai/ollama.js';
 import { BookingService } from './booking/service.js';
-import { env } from './config/env.js';
+import { dbConfig, env } from './config/env.js';
 import { openDb } from './db/client.js';
 import { getTenant, listTenants } from './db/repos.js';
 import { createGoogle } from './google/index.js';
@@ -12,7 +12,7 @@ import { SessionManager } from './whatsapp/manager.js';
 const config = env();
 log.level = config.LOG_LEVEL;
 
-const db = openDb(config.DATABASE_FILE);
+const db = await openDb(dbConfig(config));
 const google = createGoogle(config.GOOGLE_SERVICE_ACCOUNT_KEY_FILE);
 const llm = new OllamaProvider(config.OLLAMA_URL, config.OLLAMA_MODEL);
 const booking = new BookingService(db, google);
@@ -53,13 +53,13 @@ startAdmin(
 );
 log.info(`Panel de control: http://localhost:${config.PORT}`);
 
-const tenants = listTenants(db);
+const tenants = await listTenants(db);
 if (!tenants.length) log.warn('No hay negocios. Ejecuta "npm run seed" o crea uno desde el panel.');
 await sessions.sync(tenants);
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
-    for (const t of listTenants(db)) sessions.stop(t.id);
+    for (const t of tenants) sessions.stop(t.id);
     process.exit(0);
   });
 }

@@ -4,7 +4,7 @@ import { parseTenantConfig } from '../src/tenants/schema.js';
 import { exampleTenant, testDb } from './helpers.js';
 
 describe('configuración de negocio', () => {
-  it('el ejemplo es válido y contiene los datos del negocio de prueba', () => {
+  it('el ejemplo es válido y contiene los datos del negocio de prueba', async () => {
     const t = exampleTenant();
     expect(t.nombre).toBe('Mi Estudio Web');
     expect(t.modo).toBe('test');
@@ -22,13 +22,13 @@ describe('configuración de negocio', () => {
     expect(t.ubicaciones.find((u) => u.id === 'presencial')?.activa).toBe(false);
   });
 
-  it('rechaza una ubicación presencial activa sin dirección', () => {
+  it('rechaza una ubicación presencial activa sin dirección', async () => {
     const t = exampleTenant();
     const ubicaciones = t.ubicaciones.map((u) => (u.id === 'presencial' ? { ...u, activa: true } : u));
     expect(() => parseTenantConfig({ ...t, ubicaciones })).toThrow(/hace falta poner la dirección/);
   });
 
-  it('valida servicio_por_defecto y acepta vacío como "ninguno"', () => {
+  it('valida servicio_por_defecto y acepta vacío como "ninguno"', async () => {
     const t = exampleTenant();
     expect(() => parseTenantConfig({ ...t, servicio_por_defecto: 'no-existe' })).toThrow(
       /servicio_por_defecto: Servicio "no-existe" no existe/,
@@ -38,13 +38,13 @@ describe('configuración de negocio', () => {
     expect(empty.pregunta_inicial).toBeUndefined();
   });
 
-  it('rechaza servicios que apuntan a ubicaciones inexistentes', () => {
+  it('rechaza servicios que apuntan a ubicaciones inexistentes', async () => {
     const t = exampleTenant();
     const servicios = [{ ...t.servicios[0]!, ubicaciones: ['marte'] }];
     expect(() => parseTenantConfig({ ...t, servicios })).toThrow(/marte/);
   });
 
-  it('acepta la URL completa de la hoja y guarda solo el ID', () => {
+  it('acepta la URL completa de la hoja y guarda solo el ID', async () => {
     const t = exampleTenant();
     const url = 'https://docs.google.com/spreadsheets/d/1AbC_d-EF23/edit#gid=0';
     expect(
@@ -52,10 +52,10 @@ describe('configuración de negocio', () => {
     ).toBe('1AbC_d-EF23');
   });
 
-  it('guarda y actualiza un negocio en la BD', () => {
-    const db = testDb();
-    const t = getTenant(db, 'mi-estudio-web')!;
-    saveTenant(db, { ...t, modo: 'live' });
-    expect(getTenant(db, 'mi-estudio-web')?.modo).toBe('live');
+  it('guarda y actualiza un negocio en la BD', async () => {
+    const db = await testDb();
+    const t = (await getTenant(db, 'mi-estudio-web'))!;
+    await saveTenant(db, { ...t, modo: 'live' });
+    expect((await getTenant(db, 'mi-estudio-web'))?.modo).toBe('live');
   });
 });
