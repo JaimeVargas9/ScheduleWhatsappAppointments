@@ -19,6 +19,7 @@ export default tseslint.config(
         URLSearchParams: 'readonly',
         localStorage: 'readonly',
         confirm: 'readonly',
+        prompt: 'readonly',
         alert: 'readonly',
         console: 'readonly',
         URL: 'readonly',

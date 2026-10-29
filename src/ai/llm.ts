@@ -13,6 +13,6 @@ export type ToolDefinition = {
 export type LLMReply = { content: string; toolCalls: ToolCall[] };
 
 export interface LLMProvider {
-  chat(messages: ChatMessage[], tools?: ToolDefinition[]): Promise<LLMReply>;
+  chat(messages: ChatMessage[], tools?: ToolDefinition[], signal?: AbortSignal): Promise<LLMReply>;
   check(): Promise<{ ok: boolean; message: string }>;
 }

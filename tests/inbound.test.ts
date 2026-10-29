@@ -13,6 +13,7 @@ import {
   type Transport,
 } from '../src/whatsapp/inbound.js';
 import { normalizeMessage, type Inbound } from '../src/whatsapp/jid.js';
+import { RateLimiter, Semaphore } from '../src/whatsapp/limits.js';
 import { fakeGoogle } from './fakes.js';
 import { exampleTenant, testDb } from './helpers.js';
 
@@ -50,6 +51,7 @@ async function setup(tenant: TenantConfig = exampleTenant(), allowed = [ALLOWED,
     historyMessages: 20,
     allowedTestNumbers: allowed,
     humanDelay: async () => {},
+    limits: { maxChars: 1000, rate: new RateLimiter(100, 1000), llm: new Semaphore(4), deadlineMs: 10_000 },
   };
   const sent: { jid: string; text: string; id: string }[] = [];
   const echoes: Promise<Outcome>[] = [];

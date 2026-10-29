@@ -112,6 +112,7 @@ function clearTimers() {
 
 async function loadOverview() {
   state.overview = await api('/api/overview');
+  document.body.classList.toggle('role-negocio', state.overview.user.role !== 'admin');
   const ids = state.overview.tenants.map((t) => t.id);
   if (!ids.includes(state.tenant)) state.tenant = ids.includes(remembered()) ? remembered() : ids[0] || null;
   $('#tenant').innerHTML = state.overview.tenants
@@ -160,6 +161,7 @@ const ROUTES = {
   negocio: business,
   whatsapp: whatsapp,
   actividad: activity,
+  cuenta: account,
 };
 
 async function route() {
@@ -1621,3 +1623,110 @@ async function activity(alive) {
 }
 
 route();
+
+/* ---------------- Cuenta y usuarios ---------------- */
+
+async function account(alive) {
+  const me = state.overview.user;
+  const isAdmin = me.role === 'admin';
+  const users = isAdmin ? await api('/api/users') : [];
+  if (!alive()) return;
+  const tenantName = (id) => state.overview.tenants.find((t) => t.id === id)?.nombre || id;
+  setView(`
+    <div class="page-head"><div><h1>Cuenta y usuarios</h1>
+      <p class="sub">Has entrado como <b>${esc(me.username)}</b> (${isAdmin ? 'administrador' : `negocio: ${esc(tenantName(me.tenantId))}`}).</p></div></div>
+    <section class="card card-pad">
+      <h2>Cambiar mi contraseña</h2>
+      <p class="sub">Al cambiarla se cierran tus sesiones abiertas en otros dispositivos.</p>
+      <form id="pw-form" class="form-grid">
+        <label class="field"><span>Contraseña actual</span><input type="password" name="actual" autocomplete="current-password" required /></label>
+        <label class="field"><span>Contraseña nueva</span><input type="password" name="nueva" autocomplete="new-password" minlength="10" required />
+          <small>Al menos 10 caracteres.</small></label>
+        <div class="full"><button class="btn" type="submit">${icon('check')}Cambiar contraseña</button></div>
+      </form>
+    </section>
+    ${
+      isAdmin
+        ? `<section class="card card-pad" style="margin-top:16px">
+      <h2>Usuarios del panel</h2>
+      <p class="sub">Un usuario de negocio solo ve y gestiona su propio negocio.</p>
+      <table class="table"><thead><tr><th>Usuario</th><th>Rol</th><th>Negocio</th><th><span class="sr-only">Acciones</span></th></tr></thead>
+        <tbody>${users
+          .map(
+            (
+              u,
+            ) => `<tr><td>${esc(u.username)}</td><td>${u.role === 'admin' ? 'Administrador' : 'Negocio'}</td>
+              <td>${u.tenantId ? esc(tenantName(u.tenantId)) : '—'}</td>
+              <td class="row-actions"><button class="btn btn-secondary" data-reset="${u.id}" data-name="${esc(u.username)}">Nueva contraseña</button>
+              ${u.id === me.id ? '' : `<button class="btn btn-danger" data-delete="${u.id}" data-name="${esc(u.username)}">Borrar</button>`}</td></tr>`,
+          )
+          .join('')}</tbody></table>
+      <h3>Crear usuario</h3>
+      <form id="user-form" class="form-grid">
+        <label class="field"><span>Usuario</span><input name="username" autocomplete="off" required minlength="3" maxlength="64" /></label>
+        <label class="field"><span>Contraseña</span><input type="password" name="password" autocomplete="new-password" minlength="10" required /></label>
+        <label class="field"><span>Rol</span><select name="role"><option value="negocio">Negocio</option><option value="admin">Administrador</option></select></label>
+        <label class="field"><span>Negocio</span><select name="tenantId">${state.overview.tenants
+          .map((t) => `<option value="${esc(t.id)}">${esc(t.nombre)}</option>`)
+          .join('')}</select></label>
+        <div class="full"><button class="btn" type="submit">${icon('plus')}Crear usuario</button></div>
+      </form>
+    </section>`
+        : ''
+    }`);
+
+  $('#pw-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await api('/api/me/password', {
+        method: 'POST',
+        body: JSON.stringify({ actual: f.get('actual'), nueva: f.get('nueva') }),
+      });
+      e.target.reset();
+      toast('Contraseña cambiada.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  if (!isAdmin) return;
+  $('#user-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    if (f.role === 'admin') f.tenantId = null;
+    try {
+      await api('/api/users', { method: 'POST', body: JSON.stringify(f) });
+      toast(`Usuario ${f.username} creado.`);
+      account(alive);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  view.querySelectorAll('[data-reset]').forEach((b) => {
+    b.onclick = async () => {
+      const password = prompt(`Nueva contraseña para ${b.dataset.name} (mínimo 10 caracteres):`);
+      if (!password) return;
+      try {
+        await api(`/api/users/${b.dataset.reset}/password`, {
+          method: 'POST',
+          body: JSON.stringify({ password }),
+        });
+        toast('Contraseña cambiada. Sus sesiones abiertas se han cerrado.');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+  view.querySelectorAll('[data-delete]').forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm(`¿Borrar el usuario ${b.dataset.name}? No podrá volver a entrar.`)) return;
+      try {
+        await api(`/api/users/${b.dataset.delete}`, { method: 'DELETE' });
+        toast('Usuario borrado.');
+        account(alive);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+}

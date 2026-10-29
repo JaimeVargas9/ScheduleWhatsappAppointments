@@ -15,7 +15,6 @@ import type { ChatMessage, LLMProvider } from './llm.js';
 import { buildSystemPrompt } from './prompt.js';
 import { TOOL_DEFINITIONS, runTool } from './tools/index.js';
 
-const MAX_STEPS = 8;
 const MAX_NUDGES = 2;
 const BOOKING_OK = /"(creada|cancelada|reprogramada|confirmada)":true/;
 const FALLBACK =
@@ -32,7 +31,14 @@ export function withAiDisclosure(text: string, businessName: string): string {
     : `_Te atiende el asistente virtual (IA) de ${businessName}._\n\n${text}`;
 }
 
-export type AgentDeps = { db: Db; llm: LLMProvider; booking: BookingService; historyMessages: number };
+export type AgentDeps = {
+  db: Db;
+  llm: LLMProvider;
+  booking: BookingService;
+  historyMessages: number;
+  // Model/tool round trips per client message (REN-01: fewer steps, less time and load).
+  maxSteps?: number;
+};
 
 function toChat(m: Message): ChatMessage {
   if (m.role === 'tool') return { role: 'tool', content: m.content, tool_name: m.toolName ?? '' };
@@ -59,6 +65,7 @@ export async function runAgent(
     phone: string;
     text: string;
     handoff: (reason: string) => Promise<void>;
+    signal?: AbortSignal;
   },
 ): Promise<string> {
   const { db, llm, booking } = deps;
@@ -89,8 +96,9 @@ export async function runAgent(
   const disclose = (text: string) => (firstReply ? withAiDisclosure(text, tenant.nombre) : text);
   let nudges = 0;
 
-  for (let step = 0; step < MAX_STEPS; step++) {
-    const reply = await llm.chat(messages, TOOL_DEFINITIONS);
+  for (let step = 0; step < (deps.maxSteps ?? 5); step++) {
+    input.signal?.throwIfAborted();
+    const reply = await llm.chat(messages, TOOL_DEFINITIONS, input.signal);
     if (!reply.toolCalls.length) {
       const toolMsgs = messages.filter((m) => m.role === 'tool');
       const problem = reply.content
@@ -103,10 +111,7 @@ export async function runAgent(
         : null;
       if (problem && nudges < MAX_NUDGES) {
         nudges++;
-        log.debug(
-          { problem, draft: reply.content.slice(0, 300) },
-          'Respuesta del modelo rechazada por el validador',
-        );
+        log.debug({ problem }, 'Respuesta del modelo rechazada por el validador');
         messages.push({ role: 'user', content: `[Mensaje interno del sistema, no del cliente] ${problem}` });
         continue;
       }
@@ -137,7 +142,11 @@ export async function runAgent(
   return fallback;
 }
 
-export async function summarizeIfNeeded(deps: AgentDeps, conversationId: number): Promise<void> {
+export async function summarizeIfNeeded(
+  deps: AgentDeps,
+  conversationId: number,
+  signal?: AbortSignal,
+): Promise<void> {
   const conv = await getConversation(deps.db, conversationId);
   if (!conv) return;
   const pending = await messagesAfter(deps.db, conversationId, conv.summarizedUpTo);
@@ -146,14 +155,18 @@ export async function summarizeIfNeeded(deps: AgentDeps, conversationId: number)
   const transcript = old
     .map((m) => `${m.role === 'user' ? 'Cliente' : 'Asistente'}: ${m.content}`)
     .join('\n');
-  const reply = await deps.llm.chat([
-    {
-      role: 'system',
-      content:
-        'Resume en 5 líneas como máximo esta conversación de WhatsApp entre un cliente y el asistente de un negocio. Conserva nombre del cliente, qué necesita, citas acordadas (ID, día y hora) y temas pendientes.',
-    },
-    { role: 'user', content: `${conv.summary ? `Resumen previo: ${conv.summary}\n\n` : ''}${transcript}` },
-  ]);
+  const reply = await deps.llm.chat(
+    [
+      {
+        role: 'system',
+        content:
+          'Resume en 5 líneas como máximo esta conversación de WhatsApp entre un cliente y el asistente de un negocio. Conserva nombre del cliente, qué necesita, citas acordadas (ID, día y hora) y temas pendientes.',
+      },
+      { role: 'user', content: `${conv.summary ? `Resumen previo: ${conv.summary}\n\n` : ''}${transcript}` },
+    ],
+    undefined,
+    signal,
+  );
   await updateConversation(deps.db, conversationId, {
     summary: reply.content,
     summarizedUpTo: pending[pending.length - deps.historyMessages - 1]!.id,

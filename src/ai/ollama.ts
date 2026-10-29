@@ -14,7 +14,7 @@ export class OllamaProvider implements LLMProvider {
     private model: string,
   ) {}
 
-  async chat(messages: ChatMessage[], tools?: ToolDefinition[]): Promise<LLMReply> {
+  async chat(messages: ChatMessage[], tools?: ToolDefinition[], signal?: AbortSignal): Promise<LLMReply> {
     const res = await fetch(`${this.baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -27,7 +27,7 @@ export class OllamaProvider implements LLMProvider {
         keep_alive: '30m',
         options: { temperature: 0.1, num_ctx: 8192 },
       }),
-      signal: AbortSignal.timeout(180_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000),
     });
     const data = (await res.json()) as OllamaChatResponse;
     if (!res.ok || data.error) throw new Error(`Ollama: ${data.error ?? res.statusText}`);

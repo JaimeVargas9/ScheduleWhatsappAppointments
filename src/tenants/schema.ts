@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ValidationError } from '../util/errors.js';
 
 export const DIAS = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'] as const;
 export type Dia = (typeof DIAS)[number];
@@ -147,7 +148,7 @@ export type Profesional = TenantConfig['profesionales'][number];
 export function parseTenantConfig(input: unknown): TenantConfig {
   const r = tenantConfigSchema.safeParse(input);
   if (!r.success) {
-    throw new Error(
+    throw new ValidationError(
       'Configuración de negocio inválida:\n' +
         r.error.issues.map((i) => `  - ${i.path.join('.') || '(raíz)'}: ${i.message}`).join('\n'),
     );

@@ -23,8 +23,9 @@ describe('parseEnv', () => {
     });
   });
 
-  it('falla con un mensaje claro si falta la contraseña del panel', () => {
-    expect(() => parseEnv({ ...base, ADMIN_PASSWORD: undefined })).toThrow(/ADMIN_PASSWORD/);
+  it('falla con un mensaje claro si la contraseña inicial del panel es corta', () => {
+    expect(() => parseEnv({ ...base, ADMIN_PASSWORD: '1234' })).toThrow(/ADMIN_PASSWORD/);
+    expect(parseEnv({ ...base, ADMIN_PASSWORD: undefined }).ADMIN_PASSWORD).toBeUndefined();
   });
 
   it('exige los datos de MySQL o DATABASE_URL', () => {

@@ -12,11 +12,24 @@ const phoneList = z
       .filter(Boolean),
   );
 
+const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
+
 const envSchema = z
   .object({
     PORT: z.coerce.number().int().positive().default(3000),
-    ADMIN_USER: z.string().min(1),
-    ADMIN_PASSWORD: z.string().min(8, 'ADMIN_PASSWORD debe tener al menos 8 caracteres'),
+    // Only used to create the first administrator when the users table is empty.
+    ADMIN_USER: z.string().min(1).optional(),
+    ADMIN_PASSWORD: z.string().min(8, 'ADMIN_PASSWORD debe tener al menos 8 caracteres').optional(),
+    SESSION_ABSOLUTE_HOURS: z.coerce.number().positive().max(720).default(168),
+    SESSION_IDLE_MINUTES: z.coerce.number().positive().max(43_200).default(480),
+    COOKIE_SECURE: z.enum(['auto', 'always', 'never']).default('auto'),
+    TRUST_PROXY: bool.default(false),
+    MAX_INBOUND_CHARS: z.coerce.number().int().min(100).max(10_000).default(1000),
+    RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).default(8),
+    RATE_LIMIT_PER_HOUR: z.coerce.number().int().min(1).default(60),
+    OLLAMA_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
+    MESSAGE_DEADLINE_SECONDS: z.coerce.number().int().min(10).max(900).default(120),
+    AGENT_MAX_STEPS: z.coerce.number().int().min(2).max(12).default(5),
     OLLAMA_URL: z.url().default('http://localhost:11434'),
     OLLAMA_MODEL: z.string().min(1).default('qwen3:8b'),
     GOOGLE_SERVICE_ACCOUNT_KEY_FILE: z.string().default('./credentials/google-key.json'),
@@ -39,7 +52,8 @@ const envSchema = z
       return;
     }
     for (const key of ['DB_USER', 'DB_PASSWORD', 'DB_NAME'] as const)
-      if (!e[key]) ctx.addIssue({ code: 'custom', path: [key], message: 'obligatorio (o usa DATABASE_URL)' });
+      if (e[key] === undefined || (key !== 'DB_PASSWORD' && !e[key]))
+        ctx.addIssue({ code: 'custom', path: [key], message: 'obligatorio (o usa DATABASE_URL)' });
   });
 
 export type Env = z.infer<typeof envSchema>;

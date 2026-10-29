@@ -5,11 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Agendo · Panel</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <meta name="csp-nonce" content="__CSP_NONCE__" />
     <link
-      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      href="/fonts/plus-jakarta-sans-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
     />
     <link rel="stylesheet" href="/app.css" />
     <script src="/vendor/fullcalendar.js" defer></script>
@@ -53,6 +55,9 @@
         >
         <a href="#/actividad" data-route="actividad"
           ><svg><use href="#i-activity" /></svg>Actividad</a
+        >
+        <a href="#/cuenta" data-route="cuenta"
+          ><svg><use href="#i-user" /></svg>Cuenta y usuarios</a
         >
       </nav>
 

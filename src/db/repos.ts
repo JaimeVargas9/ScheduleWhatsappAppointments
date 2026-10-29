@@ -4,6 +4,7 @@ import { ConflictError } from '../util/errors.js';
 import type { Executor } from './client.js';
 import {
   appointments,
+  auditLog,
   conversations,
   logs,
   messages,
@@ -265,4 +266,14 @@ export async function deleteClientData(db: Executor, tenantId: string, phone: st
       .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))) as Affected;
     return { appointments: appts, conversations: res[0].affectedRows };
   });
+}
+
+export async function audit(
+  db: Executor,
+  username: string,
+  action: string,
+  tenantId: string | null,
+  detail: Record<string, unknown> | null,
+): Promise<void> {
+  await db.insert(auditLog).values({ username, action, tenantId, detail });
 }

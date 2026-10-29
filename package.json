@@ -21,9 +21,11 @@
     "probar:ia": "tsx scripts/probar-ia.ts",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "db:import-sqlite": "tsx scripts/migrate-sqlite-to-mysql.ts",
-    "sync:reconcile": "tsx scripts/sync-reconcile.ts"
+    "sync:reconcile": "tsx scripts/sync-reconcile.ts",
+    "user:create": "tsx scripts/user-create.ts"
   },
   "dependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
     "@googleapis/calendar": "^20.1.0",
     "@googleapis/sheets": "^18.1.1",
     "@hono/node-server": "^2.1.5",
