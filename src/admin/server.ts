@@ -30,6 +30,7 @@ import {
   updateConversation,
 } from '../db/repos.js';
 import type { Google } from '../google/index.js';
+import type { HealthMonitor } from '../ops/health.js';
 import { SHEET_HEADER } from '../google/sheets.js';
 import { retryFailed, syncCounts, syncStates } from '../sync/outbox.js';
 import { sheetRow } from '../sync/project.js';
@@ -92,6 +93,7 @@ export type AdminDeps = {
   sync: Pick<SyncWorker, 'kick'>;
   model: string;
   security?: Partial<SecurityOptions>;
+  health?: Pick<HealthMonitor, 'last' | 'check'>;
 };
 
 type Env = { Variables: { user: PublicUser; secureHeadersNonce?: string } };
@@ -201,6 +203,12 @@ export function createAdminApp(deps: AdminDeps) {
 
   // ---- public routes ----
 
+  // Minimal and public (for uptime checkers): no internal details.
+  app.get('/health', async (c) => {
+    const snap = deps.health ? (deps.health.last ?? (await deps.health.check())) : null;
+    return c.json({ status: snap?.status ?? 'ok' });
+  });
+
   app.get('/login', serveStatic({ path: `${PUBLIC}/login.html` }));
   app.get('/login.js', serveStatic({ path: `${PUBLIC}/login.js` }));
   app.get('/login.css', serveStatic({ path: `${PUBLIC}/app.css` }));
@@ -274,7 +282,7 @@ export function createAdminApp(deps: AdminDeps) {
       c.set('user', user);
       return next();
     }
-    if (c.req.path.startsWith('/api/')) throw new UnauthorizedError();
+    if (/^\/(api|health)\//.test(c.req.path)) throw new UnauthorizedError();
     return c.redirect('/login');
   });
 
@@ -302,6 +310,12 @@ export function createAdminApp(deps: AdminDeps) {
   };
 
   app.get('/api/me', (c) => c.json(me(c)));
+
+  app.get('/health/detalle', async (c) => {
+    if (!deps.health) return c.json({ status: 'ok' });
+    const snap = await deps.health.check();
+    return c.json({ ...snap, whatsapp: snap.whatsapp.filter((w) => canSee(me(c), w.tenant)) });
+  });
 
   app.post('/api/me/password', async (c) => {
     const body = z.object({ actual: z.string(), nueva: z.string().max(256) }).parse(await c.req.json());

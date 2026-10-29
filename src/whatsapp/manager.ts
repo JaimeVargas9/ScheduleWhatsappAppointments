@@ -38,15 +38,39 @@ type Session = {
   timer?: NodeJS.Timeout;
 };
 
+export type WaEvent =
+  | { tenant: string; kind: 'conectado' }
+  | { tenant: string; kind: 'sesion_cerrada' }
+  | { tenant: string; kind: 'reconectando'; retries: number };
+
 export class SessionManager {
   private sessions = new Map<string, Session>();
+  private accepting = true;
+  private inflight = new Set<Promise<unknown>>();
 
   constructor(
     private deps: PipelineDeps & {
       sessionsDir: string;
       getTenant: (id: string) => Promise<TenantConfig | undefined>;
+      // OPS-04: connection changes, so the owner can be alerted.
+      onEvent?: (e: WaEvent) => void;
     },
   ) {}
+
+  // Graceful shutdown: no new messages are taken, the ones being answered may finish.
+  async drain(timeoutMs: number): Promise<boolean> {
+    this.accepting = false;
+    const all = Promise.allSettled([...this.inflight]).then(() => true);
+    return Promise.race([all, new Promise<boolean>((r) => setTimeout(() => r(false), timeoutMs).unref())]);
+  }
+
+  stopAll(): void {
+    for (const id of [...this.sessions.keys()]) this.stop(id);
+  }
+
+  async statuses(): Promise<{ tenant: string; status: WaStatus }[]> {
+    return [...this.sessions.entries()].map(([tenant, s]) => ({ tenant, status: s.status }));
+  }
 
   async sync(tenants: TenantConfig[]): Promise<void> {
     for (const t of tenants) {
@@ -148,6 +172,7 @@ export class SessionManager {
         s.connectedAt = Math.floor(Date.now() / 1000);
         s.own = { pn: userOf(sock.user?.id), lid: sock.user?.lid ? userOf(sock.user.lid) : null };
         log.info({ tenant: tenantId }, 'WhatsApp conectado');
+        this.deps.onEvent?.({ tenant: tenantId, kind: 'conectado' });
         addLog(this.deps.db, 'info', 'whatsapp_conectado', tenantId).catch((e) =>
           log.warn({ err: (e as Error).message }, 'No se pudo guardar el log'),
         );
@@ -159,6 +184,7 @@ export class SessionManager {
           s.status = 'sesion_cerrada';
           s.needsRescan = true;
           rmSync(dir, { recursive: true, force: true });
+          this.deps.onEvent?.({ tenant: tenantId, kind: 'sesion_cerrada' });
           log.warn(
             { tenant: tenantId },
             '⚠️  La sesión de WhatsApp se ha cerrado o ha caducado. Vuelve a escanear el QR desde el panel.',
@@ -177,6 +203,8 @@ export class SessionManager {
               ? 2000
               : Math.min(60_000, 1000 * 2 ** s.retries++);
         log.info({ tenant: tenantId, code, delay }, 'WhatsApp desconectado; reconectando');
+        if (!waitingForScan && code !== DisconnectReason.restartRequired)
+          this.deps.onEvent?.({ tenant: tenantId, kind: 'reconectando', retries: s.retries });
         s.timer = setTimeout(() => {
           if (!s.stopped)
             this.start(tenantId).catch((e) => log.error({ err: (e as Error).message }, 'Reconexión fallida'));
@@ -195,11 +223,16 @@ export class SessionManager {
           lidToPn: (lid) => sock.signalRepository.lidMapping.getPNForLID(lid),
         });
         if ('skip' in n) continue;
+        // ponytail: a message arriving in the few seconds of a shutdown is not answered (it stays in the
+        // chat, visible to the owner); queue it in MySQL if restarts ever become frequent.
+        if (!this.accepting) continue;
         const transport = this.transport(tenantId);
         if (!transport) continue;
-        handleInbound(this.deps, tenant, n, transport)
+        const job = handleInbound(this.deps, tenant, n, transport)
           .then((outcome) => log.debug({ tenant: tenantId, outcome }, 'Mensaje procesado'))
-          .catch((e) => log.error({ err: (e as Error).message }, 'Error inesperado procesando mensaje'));
+          .catch((e) => log.error({ err: (e as Error).message }, 'Error inesperado procesando mensaje'))
+          .finally(() => this.inflight.delete(job));
+        this.inflight.add(job);
       }
     });
   }

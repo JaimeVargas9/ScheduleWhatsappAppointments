@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import type { DbConfig } from '../db/client.js';
+import { fromRoot } from '../util/paths.js';
 
 const phoneList = z
   .string()
@@ -44,6 +45,21 @@ const envSchema = z
     SESSIONS_DIR: z.string().default('./sessions'),
     HISTORY_MESSAGES: z.coerce.number().int().min(4).max(100).default(20),
     LOG_LEVEL: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info'),
+    LOG_DIR: z.string().default('./logs'),
+    LOG_RETENTION_FILES: z.coerce.number().int().min(1).default(14),
+    OLLAMA_NUM_CTX: z.coerce.number().int().min(2048).max(131_072).default(8192),
+    OLLAMA_TIMEOUT_SECONDS: z.coerce.number().int().min(10).max(900).default(180),
+    SYNC_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(12),
+    SHUTDOWN_TIMEOUT_SECONDS: z.coerce.number().int().min(1).max(300).default(20),
+    ALERT_TELEGRAM_BOT_TOKEN: z.string().optional(),
+    ALERT_TELEGRAM_CHAT_ID: z.string().optional(),
+    ALERT_NTFY_URL: z.url().optional(),
+    ALERT_NTFY_TOKEN: z.string().optional(),
+    ALERT_DEDUP_MINUTES: z.coerce.number().int().min(1).default(30),
+    ALERT_WHATSAPP_RETRIES: z.coerce.number().int().min(1).default(5),
+    DISK_MIN_FREE_PERCENT: z.coerce.number().min(1).max(90).default(10),
+    BACKUP_STATUS_FILE: z.string().default('./logs/backup-status.json'),
+    BACKUP_MAX_AGE_HOURS: z.coerce.number().int().min(1).default(36),
   })
   .superRefine((e, ctx) => {
     if (e.DATABASE_URL) {
@@ -95,7 +111,7 @@ let cached: Env | undefined;
 
 export function env(): Env {
   if (!cached) {
-    if (existsSync('.env')) process.loadEnvFile('.env');
+    if (existsSync(fromRoot('.env'))) process.loadEnvFile(fromRoot('.env'));
     cached = parseEnv(process.env);
   }
   return cached;

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Restringe con icacls los permisos NTFS de los datos sensibles del bot (SEG-06).
 
