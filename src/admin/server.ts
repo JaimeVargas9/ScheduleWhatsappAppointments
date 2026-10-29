@@ -30,6 +30,7 @@ import {
   updateConversation,
 } from '../db/repos.js';
 import type { Google } from '../google/index.js';
+import { eraseClient, exportClient, exportTenant, offboardTenant } from '../legal/gdpr.js';
 import type { HealthMonitor } from '../ops/health.js';
 import { SHEET_HEADER } from '../google/sheets.js';
 import { retryFailed, syncCounts, syncStates } from '../sync/outbox.js';
@@ -45,7 +46,7 @@ import {
   UnauthorizedError,
   ValidationError,
 } from '../util/errors.js';
-import { log } from '../util/log.js';
+import { log, maskPhone } from '../util/log.js';
 import { fromRoot } from '../util/paths.js';
 import type { SessionManager } from '../whatsapp/manager.js';
 import {
@@ -625,6 +626,52 @@ export function createAdminApp(deps: AdminDeps) {
     const conv = await conversationOr404(c);
     await updateConversation(db, conv.id, { handoff: false, handoffReason: null, handoffAt: null });
     return c.json({ ok: true });
+  });
+
+  // ---- GDPR (UX-01, LEG-03): admin only ----
+
+  const phoneParam = (c: Context<Env>) => {
+    const phone = (c.req.param('phone') ?? '').replace(/\D/g, '');
+    if (phone.length < 8) throw new ValidationError('Teléfono no válido');
+    return phone;
+  };
+  const download = (c: Context<Env>, name: string, data: unknown) =>
+    c.body(JSON.stringify(data, null, 2), 200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-disposition': `attachment; filename="${name}"`,
+    });
+
+  app.get('/api/tenants/:id/clients/:phone/export', adminOnly, async (c) => {
+    const t = await tenantOr404(c);
+    const phone = phoneParam(c);
+    await audit(db, me(c).username, 'exportacion_cliente', t.id, { telefono: maskPhone(phone) });
+    return download(c, `datos-${t.id}-${phone}.json`, await exportClient(db, t.id, phone));
+  });
+
+  app.post('/api/tenants/:id/clients/:phone/erase', adminOnly, async (c) => {
+    const t = await tenantOr404(c);
+    const phone = phoneParam(c);
+    const { confirmacion } = z.object({ confirmacion: z.string() }).parse(await c.req.json());
+    if (confirmacion.replace(/\D/g, '') !== phone)
+      throw new ValidationError('Para confirmar, escribe el teléfono del cliente tal cual');
+    const result = await eraseClient(db, t, phone, me(c).username);
+    deps.sync.kick();
+    return c.json(result);
+  });
+
+  app.get('/api/tenants/:id/export', adminOnly, async (c) => {
+    const t = await tenantOr404(c);
+    await audit(db, me(c).username, 'exportacion_negocio', t.id, null);
+    return download(c, `datos-${t.id}.json`, await exportTenant(db, t));
+  });
+
+  app.post('/api/tenants/:id/offboard', adminOnly, async (c) => {
+    const t = await tenantOr404(c);
+    const { confirmacion } = z.object({ confirmacion: z.string() }).parse(await c.req.json());
+    if (confirmacion.trim() !== t.id)
+      throw new ValidationError('Para confirmar, escribe el identificador del negocio');
+    await sessions.unlink(t.id);
+    return c.json(await offboardTenant(db, t, me(c).username));
   });
 
   app.get('/api/logs', async (c) => {

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { runAgent } from '../src/ai/agent.js';
 import type { ChatMessage, LLMProvider, LLMReply } from '../src/ai/llm.js';
 import { buildSystemPrompt } from '../src/ai/prompt.js';
-import { withLegacyPromptDefaults } from '../src/tenants/schema.js';
+import { privacyNotice, withLegacyPromptDefaults } from '../src/tenants/schema.js';
 import { BookingService } from '../src/booking/service.js';
 import { SyncWorker } from '../src/sync/worker.js';
 import { appointmentsInRange, getOrCreateConversation } from '../src/db/repos.js';
@@ -379,7 +379,7 @@ describe('aviso de IA (Ley de IA de la UE)', () => {
     const s = await setup();
     const llm = new ScriptedLLM([say('¡Hola! ¿En qué te ayudo?'), say('Claro, dime.')]);
     expect(await s.send(llm, 'hola')).toBe(
-      '_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\n¡Hola! ¿En qué te ayudo?',
+      `_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\n¡Hola! ¿En qué te ayudo?\n\n${privacyNotice(s.tenant)}`,
     );
     expect(await s.send(llm, 'tengo una duda')).toBe('Claro, dime.');
   });
@@ -387,7 +387,9 @@ describe('aviso de IA (Ley de IA de la UE)', () => {
   it('no duplica el aviso si el modelo ya se presenta como asistente virtual', async () => {
     const s = await setup();
     const llm = new ScriptedLLM([say('Hola, soy el asistente virtual de Mi Estudio Web.')]);
-    expect(await s.send(llm, 'hola')).toBe('Hola, soy el asistente virtual de Mi Estudio Web.');
+    expect(await s.send(llm, 'hola')).toBe(
+      `Hola, soy el asistente virtual de Mi Estudio Web.\n\n${privacyNotice(s.tenant)}`,
+    );
   });
 });
 

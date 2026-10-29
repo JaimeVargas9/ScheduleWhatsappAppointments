@@ -6,6 +6,7 @@ import { dbConfig, env } from './config/env.js';
 import { closeDb, openDb } from './db/client.js';
 import { getTenant, listTenants } from './db/repos.js';
 import { createGoogle } from './google/index.js';
+import { runRetention } from './legal/retention.js';
 import { Alerts, notifiersFromEnv } from './ops/alerts.js';
 import { HealthMonitor } from './ops/health.js';
 import { runShutdown } from './ops/shutdown.js';
@@ -125,6 +126,18 @@ const housekeeping = setInterval(
   () => void purgeExpiredSessions(db, security).catch(() => undefined),
   3_600_000,
 );
+// LEG-02 / REN-03: daily purge, first run a minute after start.
+const purge = async () => {
+  try {
+    const r = await runRetention(db, await listTenants(db), { techDays: config.RETENTION_TECH_DAYS });
+    log.info({ purga: r }, 'Purga de conservación hecha');
+    sync.kick();
+  } catch (e) {
+    log.error({ err: (e as Error).message }, 'La purga de conservación ha fallado');
+  }
+};
+const retentionStart = setTimeout(() => void purge(), 60_000);
+const retention = setInterval(() => void purge(), 24 * 3_600_000);
 
 // COD-03: stop taking messages, let the ones in progress finish, then close everything in order.
 let stopping = false;
@@ -135,7 +148,15 @@ async function shutdown(signal: string) {
   const timeoutMs = config.SHUTDOWN_TIMEOUT_SECONDS * 1000;
   const code = await runShutdown(
     [
-      { name: 'parar las tareas periódicas', run: () => (health.stop(), clearInterval(housekeeping)) },
+      {
+        name: 'parar las tareas periódicas',
+        run: () => (
+          health.stop(),
+          clearInterval(housekeeping),
+          clearTimeout(retentionStart),
+          clearInterval(retention)
+        ),
+      },
       {
         name: 'esperar a las conversaciones en curso',
         run: async () => {

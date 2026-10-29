@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { ValidationError } from '../util/errors.js';
 
+export const DEFAULT_PRIVACY_NOTICE =
+  'ℹ️ {{negocio}} usa tu nombre, tu teléfono y lo que escribas aquí solo para gestionar tus citas. ' +
+  'Puedes pedir verlos, corregirlos o borrarlos escribiendo a este mismo chat. Más información: {{url}}';
+
 export const DIAS = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'] as const;
 export type Dia = (typeof DIAS)[number];
 
@@ -99,6 +103,19 @@ export const tenantConfigSchema = z
     servicio_por_defecto: z.preprocess((v) => (v === '' ? undefined : v), slug.optional()),
     pregunta_inicial: z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().max(200).optional()),
     politica_cancelacion: z.string().default(''),
+    // LEG-01: the first message to each client says who processes their data and links the policy.
+    politica_privacidad_url: z.preprocess(
+      (v) => (v === '' ? undefined : v),
+      z.url('URL no válida').optional(),
+    ),
+    aviso_privacidad: z.string().trim().max(600).default(DEFAULT_PRIVACY_NOTICE),
+    // LEG-02: how long client data is kept.
+    conservacion: z
+      .object({
+        conversaciones_meses: z.number().int().min(1).max(120).default(12),
+        citas_meses: z.number().int().min(1).max(120).default(24),
+      })
+      .default({ conversaciones_meses: 12, citas_meses: 24 }),
     pendientes: z.array(z.string()).default([]),
   })
   .superRefine((t, ctx) => {
@@ -122,6 +139,12 @@ export const tenantConfigSchema = z
           });
       }),
     );
+    if (t.modo === 'live' && !t.politica_privacidad_url)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['politica_privacidad_url'],
+        message: 'para atender a clientes reales (modo live) hace falta la URL de la política de privacidad',
+      });
     if (t.servicio_por_defecto && !serv.has(t.servicio_por_defecto))
       ctx.addIssue({
         code: 'custom',
@@ -162,4 +185,10 @@ export function withLegacyPromptDefaults(config: TenantConfig): TenantConfig {
   if (config.pregunta_inicial !== undefined || config.servicio_por_defecto !== undefined) return config;
   const reunion = config.servicios.find((s) => s.nombre === 'Reunión inicial gratuita');
   return { ...config, pregunta_inicial: 'tipo de web o de negocio', servicio_por_defecto: reunion?.id };
+}
+
+export function privacyNotice(tenant: TenantConfig): string {
+  return tenant.aviso_privacidad
+    .replaceAll('{{negocio}}', tenant.nombre)
+    .replaceAll('{{url}}', tenant.politica_privacidad_url ?? '(pídenosla por este chat)');
 }

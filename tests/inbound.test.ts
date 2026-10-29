@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { LLMProvider } from '../src/ai/llm.js';
 import { BookingService } from '../src/booking/service.js';
 import { getOrCreateConversation, messagesAfter, updateConversation, wasSentByBot } from '../src/db/repos.js';
-import type { TenantConfig } from '../src/tenants/schema.js';
+import { privacyNotice, type TenantConfig } from '../src/tenants/schema.js';
 import {
   handleInbound,
   notifyClient,
@@ -154,7 +154,7 @@ describe('deduplicación y colas', () => {
     await Promise.all([s.handle(s.msg({ text: 'uno' })), s.handle(s.msg({ text: 'dos' }))]);
     expect(s.llm.maxActive).toBe(1);
     expect(s.sent.map((x) => x.text)).toEqual([
-      '_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\nrespuesta 1',
+      `_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\nrespuesta 1\n\n${privacyNotice(s.tenant)}`,
       'respuesta 2',
     ]);
   });

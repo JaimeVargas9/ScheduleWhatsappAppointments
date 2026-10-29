@@ -8,7 +8,7 @@ import {
   upcomingAppointmentsByPhone,
 } from '../db/repos.js';
 import type { Message } from '../db/schema.js';
-import type { TenantConfig } from '../tenants/schema.js';
+import { privacyNotice, type TenantConfig } from '../tenants/schema.js';
 import { log } from '../util/log.js';
 import { checkReply, toWhatsApp } from './guard.js';
 import type { ChatMessage, LLMProvider } from './llm.js';
@@ -93,7 +93,15 @@ export async function runAgent(
   ];
   const ctx = { tenant, db, booking, conversationId, phone, userText: input.text, handoff: input.handoff };
   const firstReply = !conv.summary && !history.some((m) => m.role === 'assistant');
-  const disclose = (text: string) => (firstReply ? withAiDisclosure(text, tenant.nombre) : text);
+  // EU AI Act notice on the first reply; GDPR notice (LEG-01) until the client has been informed once.
+  const disclose = (text: string) => {
+    const withAi = firstReply ? withAiDisclosure(text, tenant.nombre) : text;
+    return conv.privacyInformedAt ? withAi : `${withAi}\n\n${privacyNotice(tenant)}`;
+  };
+  const informed = async () => {
+    if (!conv.privacyInformedAt)
+      await updateConversation(db, conversationId, { privacyInformedAt: new Date().toISOString() });
+  };
   let nudges = 0;
 
   for (let step = 0; step < (deps.maxSteps ?? 5); step++) {
@@ -117,6 +125,7 @@ export async function runAgent(
       }
       const content = disclose(problem ? ASK_AGAIN : toWhatsApp(reply.content, now) || FALLBACK);
       await addMessage(db, { conversationId, role: 'assistant', content });
+      await informed();
       return content;
     }
     await addMessage(db, {
@@ -138,6 +147,7 @@ export async function runAgent(
   }
   const fallback = disclose(FALLBACK);
   await addMessage(db, { conversationId, role: 'assistant', content: fallback });
+  await informed();
   await input.handoff('El asistente no consiguió completar la respuesta tras varios intentos.');
   return fallback;
 }

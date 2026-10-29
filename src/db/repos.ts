@@ -256,18 +256,6 @@ export function listLogs(db: Executor, tenantId: string | null, limit = 200) {
     .limit(limit);
 }
 
-export async function deleteClientData(db: Executor, tenantId: string, phone: string) {
-  return db.transaction(async (tx) => {
-    const byPhone = and(eq(appointments.tenantId, tenantId), eq(appointments.phone, phone));
-    const appts = await tx.select().from(appointments).where(byPhone);
-    await tx.delete(appointments).where(byPhone);
-    const res = (await tx
-      .delete(conversations)
-      .where(and(eq(conversations.tenantId, tenantId), eq(conversations.phone, phone)))) as Affected;
-    return { appointments: appts, conversations: res[0].affectedRows };
-  });
-}
-
 export async function audit(
   db: Executor,
   username: string,

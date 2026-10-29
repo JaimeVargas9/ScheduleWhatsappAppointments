@@ -771,11 +771,39 @@ async function openChat(id, alive, refreshList, keepScroll = false) {
              <button class="btn btn-sm" data-reactivate>Volver a activar el asistente</button></div>`
           : '<span class="badge ok">Atiende el asistente</span>'
       }
+      <div class="row-actions admin-only">
+        <a class="btn btn-sm btn-secondary" href="/api/tenants/${esc(state.tenant)}/clients/${esc(c.phone)}/export" download>Exportar sus datos</a>
+        <button class="btn btn-sm btn-danger" data-erase>Borrar datos de este cliente</button>
+      </div>
     </div>
     ${c.handoff && c.handoffReason ? `<div class="notice warn" style="margin:12px 20px 0">${icon('user')}<div><b>Motivo:</b> ${esc(c.handoffReason)}. Contesta tú desde el móvil y, cuando termines, vuelve a activar el asistente.</div></div>` : ''}
     <div class="chat-body">${items}</div>`;
   const newBody = $('.chat-body', pane);
   if (!keepScroll || atBottom) newBody.scrollTop = newBody.scrollHeight;
+  const erase = pane.querySelector('[data-erase]');
+  if (erase)
+    erase.onclick = async () => {
+      const typed = prompt(
+        `Vas a borrar las conversaciones de ${phone(c.phone)} y anonimizar sus citas (también en Google Calendar y Sheets). No se puede deshacer.
+
+Descarga antes sus datos con «Exportar sus datos» si te los ha pedido.
+
+Para confirmar, escribe su teléfono:`,
+      );
+      if (!typed) return;
+      try {
+        const r = await api(`/api/tenants/${state.tenant}/clients/${c.phone}/erase`, {
+          method: 'POST',
+          body: JSON.stringify({ confirmacion: typed }),
+        });
+        toast(`Datos borrados: ${r.conversaciones} conversación(es) y ${r.citas} cita(s) anonimizadas.`);
+        state.chat = null;
+        await refreshList();
+        pane.innerHTML = '';
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
   const btn = pane.querySelector('[data-reactivate]');
   if (btn)
     btn.onclick = async () => {
@@ -934,6 +962,7 @@ const SECTIONS = [
   ['asistente', 'Qué sabe el asistente'],
   ['profesionales', 'Equipo'],
   ['google', 'Google'],
+  ['privacidad', 'Privacidad y datos'],
 ];
 const TONOS = [
   'profesional y cercano; tutea salvo que el cliente trate de usted',
@@ -1166,6 +1195,29 @@ const SECTION_RENDER = {
     </div>`;
   },
 
+  privacidad(d) {
+    const months = (path, value) =>
+      `<input type="number" min="1" max="120" data-path="${path}" data-type="number" value="${esc(value)}" />`;
+    return `<div class="form-grid">
+      <label class="field full"><span>Enlace a tu política de privacidad</span>${input('politica_privacidad_url', d.politica_privacidad_url || '', 'type="url" placeholder="https://tu-web.es/privacidad"')}
+        <small>Obligatorio para atender a clientes reales. Hay una plantilla en docs/legal/ para adaptarla (revísala con un profesional).</small></label>
+      <label class="field full"><span>Aviso de privacidad del primer mensaje</span>${textarea('aviso_privacidad', d.aviso_privacidad, 'rows="3" maxlength="600"')}
+        <small>Se añade al primer mensaje que recibe cada cliente. {{negocio}} y {{url}} se sustituyen solos.</small></label>
+      <label class="field"><span>Borrar conversaciones a los (meses)</span>${months('conservacion.conversaciones_meses', d.conservacion.conversaciones_meses)}
+        <small>Contados desde la última cita o el último mensaje del cliente.</small></label>
+      <label class="field"><span>Anonimizar citas a los (meses)</span>${months('conservacion.citas_meses', d.conservacion.citas_meses)}
+        <small>También en Google Calendar y Sheets.</small></label>
+      <div class="full admin-only danger-zone">
+        <h3>Dar de baja el negocio</h3>
+        <p class="sub">Desconecta su WhatsApp, borra las conversaciones y los datos personales de sus clientes y sus usuarios del panel. Su Google Calendar y su hoja no se tocan. No se puede deshacer.</p>
+        <div class="row-actions" style="justify-content:flex-start">
+          <a class="btn btn-secondary" href="/api/tenants/${esc(d.id)}/export" download>${icon('external')}Descargar todos sus datos (JSON)</a>
+          <button type="button" class="btn btn-danger" data-offboard>${icon('trash')}Dar de baja el negocio</button>
+        </div>
+      </div>
+    </div>`;
+  },
+
   profesionales(d) {
     return (
       `<p class="muted" style="margin:0 0 14px">Solo si trabajáis varias personas con agendas separadas. Si atiendes tú solo, déjalo vacío.</p>` +
@@ -1214,6 +1266,7 @@ const SECTION_HELP = {
   asistente: 'Información que puede usar para responder dudas.',
   profesionales: 'Opcional, para negocios con varias personas.',
   google: 'Dónde se guardan las citas.',
+  privacidad: 'Aviso a los clientes, cuánto se guardan sus datos y baja del negocio.',
 };
 
 function renderSection(name) {
@@ -1311,7 +1364,33 @@ async function business(alive) {
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (btn) runAction(btn);
+    if (e.target.closest('[data-offboard]')) offboard();
   });
+}
+
+async function offboard() {
+  const t = current();
+  const typed = prompt(
+    `Vas a dar de baja «${t.nombre}». Se desconecta su WhatsApp y se borran sus conversaciones, los datos personales de sus clientes y sus usuarios. No se puede deshacer.
+
+Descarga antes todos sus datos. Para confirmar, escribe su identificador: ${t.id}`,
+  );
+  if (!typed) return;
+  try {
+    const r = await api(`/api/tenants/${t.id}/offboard`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmacion: typed }),
+    });
+    toast(
+      `Negocio dado de baja: ${r.conversaciones} conversación(es) borradas y ${r.citas} cita(s) anonimizadas.`,
+    );
+    state.dirty = false;
+    state.tenant = null;
+    location.hash = '#/inicio';
+    route();
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 function jumpTo(id) {

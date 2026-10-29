@@ -1,6 +1,6 @@
 import { DateTime } from 'luxon';
 import { describe, expect, it } from 'vitest';
-import { deleteClientData, getOrCreateConversation, updateConversation } from '../src/db/repos.js';
+import { getOrCreateConversation, updateConversation } from '../src/db/repos.js';
 import { setup } from './panel.js';
 
 describe('panel de control', () => {
@@ -37,7 +37,7 @@ describe('panel de control', () => {
     expect(((await bad.json()) as { error: string }).error).toMatch(/servicios/);
     const ok = await s.req('/api/tenants/mi-estudio-web', {
       method: 'PUT',
-      body: JSON.stringify({ ...s.tenant, modo: 'live' }),
+      body: JSON.stringify({ ...s.tenant, modo: 'live', politica_privacidad_url: 'https://ejemplo.es/p' }),
     });
     expect(ok.status).toBe(200);
     expect(s.synced).toEqual(['mi-estudio-web']);
@@ -191,35 +191,5 @@ describe('cambiar y cancelar citas desde la agenda', () => {
     expect(s.notified[0]!.text).toContain('Estamos de baja.');
     expect(s.sheets.rows[1]![10]).toBe('Cancelada');
     expect((await s.req(`${s.base}/cancel`, { method: 'POST' })).status).toBe(409);
-  });
-});
-
-describe('borrado GDPR', () => {
-  it('borra conversaciones y citas de la BD y anonimiza Google sin borrar la fila', async () => {
-    const s = await setup();
-    const phone = '34600111222';
-    await getOrCreateConversation(s.db, 'mi-estudio-web', phone, `${phone}@s.whatsapp.net`);
-    const r = await s.booking.create(s.tenant, {
-      service: s.tenant.servicios[0]!,
-      location: s.tenant.ubicaciones[0]!,
-      phone,
-      clientName: 'Ana López',
-      start: DateTime.fromISO('2026-10-29T10:00', { zone: 'Europe/Madrid' }),
-    });
-    if (!r.creada) throw new Error('debería crearse');
-
-    const deleted = await deleteClientData(s.db, 'mi-estudio-web', phone);
-    expect(deleted).toMatchObject({ conversations: 1 });
-    for (const cita of deleted.appointments) await s.booking.anonymize(s.tenant, cita);
-
-    expect(s.sheets.rows).toHaveLength(2);
-    expect(s.sheets.rows[1]!.slice(2, 4)).toEqual(['[borrado]', '[borrado]']);
-    const ev = [...s.calendar.events.values()][0]!;
-    expect(ev.summary).not.toContain('Ana');
-    expect(ev.description).not.toContain(phone);
-    expect(await deleteClientData(s.db, 'mi-estudio-web', phone)).toEqual({
-      appointments: [],
-      conversations: 0,
-    });
   });
 });

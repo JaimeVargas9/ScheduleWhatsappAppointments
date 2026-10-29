@@ -36,6 +36,7 @@ export async function setup(over: Partial<AdminDeps> = {}) {
       needsRescan: false,
     }),
     logout: async () => {},
+    unlink: async () => {},
   } as unknown as SessionManager;
   const llm = {
     chat: async () => ({ content: '', toolCalls: [] }),
@@ -69,5 +70,10 @@ export async function setup(over: Partial<AdminDeps> = {}) {
     });
   };
   const as = (c: string) => (cookie = c);
-  return { app, req, login, as, db, tenant, booking, worker, synced, notified, notifyResult, ...g };
+  // Waits for any sync run the panel kicked off, then drains the queue.
+  const settle = async () => {
+    await worker.stop();
+    await worker.runOnce();
+  };
+  return { app, req, login, as, settle, db, tenant, booking, worker, synced, notified, notifyResult, ...g };
 }

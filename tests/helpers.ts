@@ -7,7 +7,9 @@ import { parseTenantConfig, type TenantConfig } from '../src/tenants/schema.js';
 
 export function exampleTenant(overrides: Partial<TenantConfig> = {}): TenantConfig {
   const raw = JSON.parse(readFileSync('examples/negocio.ejemplo.json', 'utf8'));
-  return parseTenantConfig({ ...raw, ...overrides });
+  // Live businesses must have a privacy policy URL (LEG-01).
+  const url = overrides.modo === 'live' ? { politica_privacidad_url: 'https://ejemplo.es/privacidad' } : {};
+  return parseTenantConfig({ ...raw, ...url, ...overrides });
 }
 
 // Each Vitest worker owns one database; every testDb() call empties it, so tests stay isolated.

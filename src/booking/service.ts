@@ -21,7 +21,6 @@ import {
   type SlotContext,
 } from '../scheduling/slots.js';
 import { enqueueSync } from '../sync/outbox.js';
-import { projectToCalendar, projectToSheets } from '../sync/project.js';
 import type { Profesional, Servicio, TenantConfig, Ubicacion } from '../tenants/schema.js';
 import { ConflictError, NotFoundError } from '../util/errors.js';
 import { log } from '../util/log.js';
@@ -284,13 +283,6 @@ export class BookingService {
     });
     await this.afterCommit();
     return updated;
-  }
-
-  // Pushes an already anonymised copy of a deleted appointment to Google.
-  async anonymize(tenant: TenantConfig, cita: Appointment): Promise<void> {
-    const anon: Appointment = { ...cita, clientName: '[borrado]', phone: '[borrado]', notes: '' };
-    await projectToCalendar(this.db, this.google, tenant, anon);
-    await projectToSheets(this.db, this.google, tenant, anon);
   }
 
   async findForClient(tenant: TenantConfig, phone: string, code: string): Promise<Appointment> {

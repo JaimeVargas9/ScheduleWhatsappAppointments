@@ -118,6 +118,14 @@ export class SessionManager {
     this.sessions.delete(tenantId);
   }
 
+  // Offboarding: unlink the device and forget the session for good.
+  async unlink(tenantId: string): Promise<void> {
+    const s = this.sessions.get(tenantId);
+    if (s?.sock && s.status === 'conectado') await s.sock.logout().catch(() => undefined);
+    this.stop(tenantId);
+    rmSync(join(this.deps.sessionsDir, tenantId), { recursive: true, force: true });
+  }
+
   async logout(tenantId: string): Promise<void> {
     const s = this.sessions.get(tenantId);
     if (s?.sock && s.status === 'conectado') await s.sock.logout().catch(() => undefined);

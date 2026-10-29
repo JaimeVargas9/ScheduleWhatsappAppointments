@@ -2001,7 +2001,8 @@ table.table {
   font-weight: 600;
 }
 
-.role-negocio [data-new-business] {
+.role-negocio [data-new-business],
+.role-negocio .admin-only {
   display: none;
 }
 
@@ -2019,4 +2020,10 @@ table.table {
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
+}
+
+.danger-zone {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+  margin-top: 8px;
 }

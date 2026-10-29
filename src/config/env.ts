@@ -59,6 +59,7 @@ const envSchema = z
     ALERT_WHATSAPP_RETRIES: z.coerce.number().int().min(1).default(5),
     DISK_MIN_FREE_PERCENT: z.coerce.number().min(1).max(90).default(10),
     BACKUP_STATUS_FILE: z.string().default('./logs/backup-status.json'),
+    RETENTION_TECH_DAYS: z.coerce.number().int().min(1).max(365).default(30),
     BACKUP_MAX_AGE_HOURS: z.coerce.number().int().min(1).default(36),
   })
   .superRefine((e, ctx) => {
