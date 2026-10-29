@@ -1,4 +1,4 @@
-import { auth, sheets } from '@googleapis/sheets';
+import type { sheets_v4 } from '@googleapis/sheets';
 
 export const SHEET_HEADER = [
   'ID cita',
@@ -25,9 +25,12 @@ export interface SheetsClient {
 
 const range = (tab: string, a1: string) => `'${tab.replace(/'/g, "''")}'!${a1}`;
 
-export function googleSheets(authClient: InstanceType<typeof auth.GoogleAuth>): SheetsClient {
-  const api = sheets({ version: 'v4', auth: authClient });
+// Google answers 400 "Unable to parse range" only when the tab does not exist yet.
+export const isMissingTab = (e: unknown) => /unable to parse range/i.test((e as Error)?.message ?? '');
 
+export type SheetsApi = Pick<sheets_v4.Sheets, 'spreadsheets'>;
+
+export function googleSheets(api: SheetsApi): SheetsClient {
   async function ensureTab(t: SheetTarget, rowsNeeded: number) {
     const meta = await api.spreadsheets.get({
       spreadsheetId: t.spreadsheetId,
@@ -60,12 +63,17 @@ export function googleSheets(authClient: InstanceType<typeof auth.GoogleAuth>): 
     }
   }
 
-  async function readAll(t: SheetTarget) {
-    const res = await api.spreadsheets.values.get({
-      spreadsheetId: t.spreadsheetId,
-      range: range(t.tab, 'A:L'),
-    });
-    return (res.data.values ?? []) as string[][];
+  async function readAll(t: SheetTarget): Promise<string[][]> {
+    try {
+      const res = await api.spreadsheets.values.get({
+        spreadsheetId: t.spreadsheetId,
+        range: range(t.tab, 'A:L'),
+      });
+      return (res.data.values ?? []) as string[][];
+    } catch (e) {
+      if (isMissingTab(e)) return [];
+      throw e;
+    }
   }
 
   return {
@@ -73,7 +81,7 @@ export function googleSheets(authClient: InstanceType<typeof auth.GoogleAuth>): 
 
     // Writes into the first free row instead of inserting one: inserted rows shift formulas that point at the tab.
     async appendRow(t, row) {
-      const existing = await readAll(t).catch(() => [] as string[][]);
+      const existing = await readAll(t);
       const values = existing.length === 0 ? [SHEET_HEADER, row] : [row];
       await ensureTab(t, existing.length + values.length);
       await api.spreadsheets.values.update({

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { auth } from '@googleapis/calendar';
+import { sheets } from '@googleapis/sheets';
 import { googleCalendar, type CalendarClient } from './calendar.js';
 import { googleSheets, type SheetsClient } from './sheets.js';
 
@@ -32,7 +33,7 @@ export function createGoogle(keyFile: string): Google {
   });
   return {
     calendar: googleCalendar(authClient),
-    sheets: googleSheets(authClient),
+    sheets: googleSheets(sheets({ version: 'v4', auth: authClient })),
     serviceAccountEmail: key.client_email ?? null,
   };
 }

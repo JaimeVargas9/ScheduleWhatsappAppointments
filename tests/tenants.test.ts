@@ -28,6 +28,16 @@ describe('configuración de negocio', () => {
     expect(() => parseTenantConfig({ ...t, ubicaciones })).toThrow(/hace falta poner la dirección/);
   });
 
+  it('valida servicio_por_defecto y acepta vacío como "ninguno"', () => {
+    const t = exampleTenant();
+    expect(() => parseTenantConfig({ ...t, servicio_por_defecto: 'no-existe' })).toThrow(
+      /servicio_por_defecto: Servicio "no-existe" no existe/,
+    );
+    const empty = parseTenantConfig({ ...t, servicio_por_defecto: '', pregunta_inicial: '' });
+    expect(empty.servicio_por_defecto).toBeUndefined();
+    expect(empty.pregunta_inicial).toBeUndefined();
+  });
+
   it('rechaza servicios que apuntan a ubicaciones inexistentes', () => {
     const t = exampleTenant();
     const servicios = [{ ...t.servicios[0]!, ubicaciones: ['marte'] }];

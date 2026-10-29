@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { runAgent } from '../src/ai/agent.js';
 import type { ChatMessage, LLMProvider, LLMReply } from '../src/ai/llm.js';
 import { buildSystemPrompt } from '../src/ai/prompt.js';
+import { withLegacyPromptDefaults } from '../src/tenants/schema.js';
 import { BookingService } from '../src/booking/service.js';
 import { appointmentsInRange, getOrCreateConversation } from '../src/db/repos.js';
 import { SHEET_HEADER } from '../src/google/sheets.js';
@@ -74,6 +75,30 @@ describe('system prompt', () => {
     expect(p).toContain('No damos precios cerrados por WhatsApp.');
     expect(p).not.toContain('Presencial');
     expect(p).not.toMatch(/\{\{\w+\}\}/);
+  });
+
+  it('solo menciona la pregunta inicial y el servicio por defecto si el negocio los tiene (COD-01)', () => {
+    const input = { now: at('2026-10-27T12:35'), clientName: null, phone: PHONE, citas: [] };
+    const withDefaults = buildSystemPrompt(exampleTenant(), input);
+    expect(withDefaults).toContain(
+      'averigua qué necesita (tipo de web o de negocio) y propón el servicio adecuado. Por defecto, "Reunión inicial gratuita".',
+    );
+    const plain = buildSystemPrompt(
+      exampleTenant({ pregunta_inicial: undefined, servicio_por_defecto: undefined }),
+      input,
+    );
+    expect(plain).toContain('averigua qué necesita y propón el servicio adecuado.\n');
+    expect(plain).not.toMatch(/tipo de web|Por defecto, /);
+  });
+
+  it('migra los negocios antiguos conservando el texto que tenía el prompt', () => {
+    const legacy = withLegacyPromptDefaults(
+      exampleTenant({ pregunta_inicial: undefined, servicio_por_defecto: undefined }),
+    );
+    expect(legacy.pregunta_inicial).toBe('tipo de web o de negocio');
+    expect(legacy.servicio_por_defecto).toBe('reunion-inicial');
+    const custom = exampleTenant({ pregunta_inicial: 'tipo de corte' });
+    expect(withLegacyPromptDefaults(custom)).toBe(custom);
   });
 
   it('se regenera con la hora actual en cada mensaje', async () => {

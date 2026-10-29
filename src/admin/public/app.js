@@ -1110,6 +1110,12 @@ const SECTION_RENDER = {
         <textarea data-path="info_extra" data-type="lines" rows="6" placeholder="Una por línea. Por ejemplo: Aparcamiento gratuito en la puerta.">${esc(d.info_extra.join('\n'))}</textarea>
         <small>Preguntas frecuentes, qué incluye cada servicio, cómo llegar… Una idea por línea. Lo que no esté aquí, el asistente dirá que no lo sabe.</small></label>
       <label class="field full"><span>Política de cancelación</span>${textarea('politica_cancelacion', d.politica_cancelacion, 'rows="2" placeholder="Por ejemplo: avisa con 24 horas para cancelar sin coste."')}</label>
+      <label class="field"><span>Servicio que propone por defecto</span><select data-path="servicio_por_defecto">
+        <option value="">Ninguno</option>
+        ${d.servicios.map((s) => `<option value="${esc(s.id)}" ${s.id === d.servicio_por_defecto ? 'selected' : ''}>${esc(s.nombre)}</option>`).join('')}
+      </select><small>Si el cliente no sabe qué pedir, el asistente le propone este.</small></label>
+      <label class="field"><span>Qué pregunta para orientar al cliente</span>${input('pregunta_inicial', d.pregunta_inicial || '', 'maxlength="200" placeholder="Por ejemplo: tipo de corte o de tratamiento"')}
+        <small>Opcional. Lo que el asistente averigua antes de proponer un servicio.</small></label>
     </div>`;
   },
 

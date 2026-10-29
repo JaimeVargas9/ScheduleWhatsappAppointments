@@ -95,6 +95,8 @@ export const tenantConfigSchema = z
       pestana: z.string().default('Citas'),
     }),
     info_extra: z.array(z.string()).default([]),
+    servicio_por_defecto: z.preprocess((v) => (v === '' ? undefined : v), slug.optional()),
+    pregunta_inicial: z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().max(200).optional()),
     politica_cancelacion: z.string().default(''),
     pendientes: z.array(z.string()).default([]),
   })
@@ -119,6 +121,12 @@ export const tenantConfigSchema = z
           });
       }),
     );
+    if (t.servicio_por_defecto && !serv.has(t.servicio_por_defecto))
+      ctx.addIssue({
+        code: 'custom',
+        path: ['servicio_por_defecto'],
+        message: `Servicio "${t.servicio_por_defecto}" no existe`,
+      });
     t.profesionales.forEach((p, i) =>
       p.servicios.forEach((s) => {
         if (!serv.has(s))
@@ -145,4 +153,12 @@ export function parseTenantConfig(input: unknown): TenantConfig {
     );
   }
   return r.data;
+}
+
+// Before COD-01 every prompt asked about "tipo de web o de negocio" and defaulted to the
+// "Reunión inicial gratuita" service. Tenants imported from that version keep that behaviour.
+export function withLegacyPromptDefaults(config: TenantConfig): TenantConfig {
+  if (config.pregunta_inicial !== undefined || config.servicio_por_defecto !== undefined) return config;
+  const reunion = config.servicios.find((s) => s.nombre === 'Reunión inicial gratuita');
+  return { ...config, pregunta_inicial: 'tipo de web o de negocio', servicio_por_defecto: reunion?.id };
 }

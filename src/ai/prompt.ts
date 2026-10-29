@@ -31,7 +31,7 @@ Mensaje de bienvenida (úsalo, con tus palabras, solo en el primer mensaje de la
 
 Reglas:
 1. Responde en mensajes cortos, como en un chat real (máximo 3-4 líneas, unas 50 palabras), con este tono: {{tono}}. Responde en el idioma del cliente. Formato de WhatsApp: *negrita* con un solo asterisco, sin títulos ni markdown. Escribe siempre las fechas al cliente con el día de la semana y el formato dd/mm/aaaa (por ejemplo: jueves 29/10/2026 a las 10:00); nunca uses el formato AAAA-MM-DD.
-2. Si el cliente no lo ha dicho, averigua qué necesita (tipo de web o de negocio) y propón el servicio adecuado. Por defecto, la "Reunión inicial gratuita".
+2. {{regla_servicio}}
 3. Para agendar necesitas: servicio, modalidad, día, hora y el nombre a nombre del cual se reserva. Pregunta solo lo que falte, de uno en uno o de dos en dos. Si el cliente no ha dicho cómo quiere la cita, pregúntaselo dándole las opciones: {{opciones_modalidad}}. No elijas tú la modalidad.
 4. NUNCA confirmes un hueco sin haber llamado antes a la herramienta consultar_disponibilidad.
 5. Si el día y la hora que pide el cliente están libres, resúmele la cita (servicio, día, hora, modalidad) y, cuando diga que sí, llama a crear_cita.
@@ -133,6 +133,15 @@ function textoCitas(tenant: TenantConfig, citas: Appointment[]): string {
   );
 }
 
+export function reglaServicio(tenant: TenantConfig): string {
+  const pregunta = tenant.pregunta_inicial ? ` (${tenant.pregunta_inicial})` : '';
+  const porDefecto = tenant.servicios.find((s) => s.id === tenant.servicio_por_defecto && s.activo);
+  return (
+    `Si el cliente no lo ha dicho, averigua qué necesita${pregunta} y propón el servicio adecuado.` +
+    (porDefecto ? ` Por defecto, "${porDefecto.nombre}".` : '')
+  );
+}
+
 function textoInfo(tenant: TenantConfig): string {
   const lineas = tenant.info_extra.map((i) => `- ${i}`);
   if (tenant.politica_cancelacion) lineas.push(`- Política de cancelación: ${tenant.politica_cancelacion}`);
@@ -174,5 +183,6 @@ export function buildSystemPrompt(
     info_extra: textoInfo(tenant),
     bienvenida: tenant.bienvenida || '(saluda con naturalidad)',
     tono: tenant.tono,
+    regla_servicio: reglaServicio(tenant),
   });
 }
