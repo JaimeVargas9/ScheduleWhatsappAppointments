@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 
 // Runs against tests/e2e/server.ts (seeded with two appointments: Lucía Martín 10:00, Pedro Sanz 12:00).
@@ -11,7 +12,7 @@ let page: Page;
 const cspErrors: string[] = [];
 
 test.beforeAll(async ({ browser }) => {
-  page = await browser.newPage();
+  page = await (await browser.newContext()).newPage();
   page.on('console', (m) => {
     if (m.type() === 'error' && /Content Security Policy/i.test(m.text())) cspErrors.push(m.text());
   });
@@ -136,4 +137,52 @@ test('accesibilidad básica: objetivos táctiles de 24 px y sin bloqueos de CSP'
     expect(small, `elementos de menos de 24x24 px en #/${route}`).toEqual([]);
   }
   expect(cspErrors).toEqual([]);
+});
+
+test('axe: sin infracciones WCAG 2.2 A/AA en las páginas principales', async () => {
+  const report: string[] = [];
+  for (const route of [
+    'login',
+    'inicio',
+    'agenda',
+    'citas',
+    'conversaciones',
+    'negocio',
+    'estadisticas',
+    'cuenta',
+  ]) {
+    if (route === 'login') {
+      const ctx = await page.context().browser()!.newContext();
+      const anon = await ctx.newPage();
+      await anon.goto('/login');
+      const r = await new AxeBuilder({ page: anon })
+        .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+        .analyze();
+      report.push(...r.violations.map((v) => `login: ${v.id} (${v.nodes.length}) ${v.help}`));
+      await ctx.close();
+      continue;
+    }
+    await page.goto(`/#/${route}`);
+    if (page.url().endsWith('/login')) {
+      await page.fill('input[name=user]', USER);
+      await page.fill('input[name=password]', PASSWORD);
+      await page.click('button[type=submit]');
+      await page.goto(`/#/${route}`);
+    }
+    await page.waitForTimeout(800);
+    expect(page.url()).not.toMatch(/\/login$/);
+    const r = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'])
+      .analyze();
+    report.push(
+      ...r.violations.map(
+        (v) =>
+          `${route}: ${v.id} (${v.nodes.length}) ${v.help} -> ${v.nodes
+            .slice(0, 2)
+            .map((n) => n.target.join(' '))
+            .join(' | ')}`,
+      ),
+    );
+  }
+  expect(report).toEqual([]);
 });

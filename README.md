@@ -386,7 +386,7 @@ npm run test:coverage
 npm run test:e2e
 ```
 
-Los e2e (Playwright) levantan un panel de prueba con MySQL real y Google simulado y usan Microsoft Edge (en CI, Chromium). `.github/workflows/ci.yml` ejecuta build, lint, tests con cobertura, `npm audit` y e2e con un servicio MySQL. Hay un _pre-commit_ ligero (lint-staged) que se instala con `npm ci`.
+Los e2e (Playwright) levantan un panel de prueba con MySQL real y Google simulado y usan Microsoft Edge (en CI, Chromium). Incluyen una auditoría con axe (WCAG 2.2 A/AA) de las páginas principales, la comprobación de objetivos táctiles de 24 px y la ausencia de bloqueos de la CSP. `.github/workflows/ci.yml` ejecuta build, lint, tests con cobertura, `npm audit` y e2e con un servicio MySQL. Hay un _pre-commit_ ligero (lint-staged) que se instala con `npm ci`.
 
 ## Comandos
 

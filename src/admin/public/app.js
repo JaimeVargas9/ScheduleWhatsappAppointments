@@ -373,6 +373,9 @@ async function agenda(alive) {
     height: 'auto',
     expandRows: true,
     headerToolbar: { left: 'prev,next today', center: 'title', right: 'timeGridWeek,dayGridMonth,listWeek' },
+    // The arrow buttons already have a name (their title); their icon glyphs are decoration.
+    datesSet: () =>
+      document.querySelectorAll('#cal .fc-icon').forEach((i) => i.setAttribute('aria-hidden', 'true')),
     buttonText: { today: 'Hoy', week: 'Semana', month: 'Mes', list: 'Lista' },
     noEventsContent: 'No hay citas en estas fechas',
     events: async (info, ok, fail) => {
@@ -665,7 +668,7 @@ async function sheet(alive) {
       <select id="estado" aria-label="Estado"><option value="">Todos los estados</option>${estados.map((e) => `<option>${esc(e)}</option>`).join('')}</select>
       <span class="muted" id="count"></span>
     </div>
-    <div class="card table-wrap"><table class="table">
+    <div class="card table-wrap" tabindex="0" role="region" aria-label="Tabla de citas"><table class="table">
       <thead><tr>${shownCols.map((i) => `<th>${esc(header[i] === 'ID cita' ? 'Código' : header[i])}</th>`).join('')}</tr></thead>
       <tbody id="rows"></tbody>
     </table></div>`;
@@ -1074,7 +1077,7 @@ const SECTION_RENDER = {
         <small>Una frase. Por ejemplo: «peluquería de barrio especializada en color y cortes de caballero».</small></label>
       <label class="field full"><span>Mensaje de bienvenida</span>${textarea('bienvenida', d.bienvenida, 'rows="3"')}
         <small>Por ley, el cliente debe saber que habla con un asistente virtual. Si el mensaje no lo dice, el asistente lo añadirá solo.</small></label>
-      <div class="field full"><span>Forma de hablar</span>${textarea('tono', d.tono, 'rows="2"')}
+      <div class="field full"><span id="tono-label">Forma de hablar</span>${textarea('tono', d.tono, 'rows="2" aria-labelledby="tono-label"')}
         <div class="chips">${TONOS.map((t, i) => `<button type="button" class="chip" data-action="tone" data-index="${i}">${esc(t.split(';')[0])}</button>`).join('')}</div></div>
       <div class="full">${toggle('activo', d.activo, 'Negocio activo (si lo desactivas, el asistente deja de atender su WhatsApp)')}</div>
     </div>`;

@@ -39,7 +39,8 @@ MySQL 8 y migrar los datos (`npm run db:import-sqlite`). Ver el plan de reversi�
 - Presupuesto de contexto del modelo: recorte del historial antes de pasarse de `OLLAMA_NUM_CTX` y
   aviso en el panel (COM-01).
 - Campos `pregunta_inicial` y `servicio_por_defecto` del negocio (COD-01).
-- Tests de integración con MySQL real, test de concurrencia de reservas, e2e con Playwright,
+- Tests de integración con MySQL real, test de concurrencia de reservas, e2e con Playwright
+  (incluida una auditoría axe WCAG 2.2 A/AA de 8 páginas),
   cobertura con umbrales, GitHub Actions, comprobación de contraste WCAG y pre-commit ligero.
 - `docs/API.md`, `docs/PLAN-MIGRACION.md`, este changelog, `renovate.json`.
 
@@ -62,7 +63,8 @@ MySQL 8 y migrar los datos (`npm run db:import-sqlite`). Ver el plan de reversi�
 - Ollama: reintentos con backoff, errores claros con respuestas no JSON y timeouts, `num_ctx` y
   timeout configurables (COM-02). Máximo de vueltas de herramientas por mensaje: 5.
 - Colores del panel ajustados a WCAG AA y foco visible en los campos (ACC-01/ACC-02); objetivos
-  táctiles de al menos 24 px.
+  táctiles de al menos 24 px; iconos de FullCalendar ocultos a lectores de pantalla, tabla de citas
+  accesible con teclado y etiqueta del campo «Forma de hablar».
 - `gdpr:delete` usa el borrado seguro y admite `--export`.
 
 ### Corregido
