@@ -56,6 +56,9 @@ export class SessionManager {
       // OPS-04: connection changes, so the owner can be alerted.
       onEvent?: (e: WaEvent) => void;
       proactive?: SendQueue;
+      // Injected in tests; Baileys' own implementations otherwise.
+      makeSocket?: typeof makeWASocket;
+      authState?: typeof useMultiFileAuthState;
     },
   ) {}
 
@@ -155,8 +158,8 @@ export class SessionManager {
     s.status = 'conectando';
 
     const dir = join(this.deps.sessionsDir, tenantId);
-    const { state, saveCreds } = await useMultiFileAuthState(dir);
-    const sock = makeWASocket({
+    const { state, saveCreds } = await (this.deps.authState ?? useMultiFileAuthState)(dir);
+    const sock = (this.deps.makeSocket ?? makeWASocket)({
       auth: state,
       logger: log.child({ wa: tenantId }, { level: 'error' }),
       browser: Browsers.windows('Desktop'),

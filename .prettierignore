@@ -7,3 +7,5 @@ PLAN.md
 dist
 coverage
 logs
+test-results
+playwright-report

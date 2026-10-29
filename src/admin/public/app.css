@@ -770,8 +770,8 @@ h3 {
 .check-btn {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
   border: 1.5px solid var(--line-strong);
   background: var(--surface);
@@ -2056,4 +2056,10 @@ table.table {
 .stat b {
   font-size: 28px;
   line-height: 1.2;
+}
+
+/* WCAG 2.5.8: checkboxes and switches are clicked through their label, which must be 24 px tall. */
+label:has(> input[type='checkbox']),
+label:has(> input[type='radio']) {
+  min-height: 24px;
 }
