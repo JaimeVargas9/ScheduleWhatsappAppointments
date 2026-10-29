@@ -20,6 +20,8 @@ import {
   type Resource,
   type SlotContext,
 } from '../scheduling/slots.js';
+import { recordMetric } from '../db/metrics.js';
+import { cancelReminders, scheduleReminder } from '../reminders/reminders.js';
 import { enqueueSync } from '../sync/outbox.js';
 import type { Profesional, Servicio, TenantConfig, Ubicacion } from '../tenants/schema.js';
 import { ConflictError, NotFoundError } from '../util/errors.js';
@@ -210,6 +212,8 @@ export class BookingService {
       };
       await insertAppointment(tx, cita);
       await enqueueSync(tx, tenant, cita, 'create');
+      await scheduleReminder(tx, tenant, cita, this.clock().toJSDate());
+      await recordMetric(tx, tenant.id, 'cita_creada');
       await addLog(tx, 'info', 'cita_creada', tenant.id, { id: cita.code, inicio: cita.start });
       return { creada: true, cita };
     });
@@ -224,6 +228,8 @@ export class BookingService {
       await updateAppointment(tx, current, patch);
       const updated = { ...current, ...patch, version: current.version + 1 };
       await enqueueSync(tx, tenant, updated, 'cancel');
+      await cancelReminders(tx, cita.id);
+      await recordMetric(tx, tenant.id, 'cita_cancelada');
       await addLog(tx, 'info', 'cita_cancelada', tenant.id, { id: cita.code });
       return updated;
     });
@@ -259,6 +265,8 @@ export class BookingService {
       await updateAppointment(tx, current, patch);
       const updated = { ...current, ...patch, version: current.version + 1 };
       await enqueueSync(tx, tenant, updated, 'update');
+      await scheduleReminder(tx, tenant, updated, this.clock().toJSDate());
+      await recordMetric(tx, tenant.id, 'cita_reprogramada');
       const event = opts.byBusiness ? 'cita_cambiada_por_negocio' : 'cita_reprogramada';
       await addLog(tx, 'info', event, tenant.id, { id: cita.code, inicio: patch.start });
       return { creada: true, cita: updated };
@@ -279,6 +287,24 @@ export class BookingService {
       await enqueueSync(tx, tenant, updated, 'update');
       if (opts.byClient)
         await addLog(tx, 'info', 'cita_confirmada_por_cliente', tenant.id, { id: cita.code });
+      return updated;
+    });
+    await this.afterCommit();
+    return updated;
+  }
+
+  // After the appointment: did the client come? (NEG-01 counts no-shows.)
+  async markAttendance(tenant: TenantConfig, cita: Appointment, status: 'completada' | 'ausente') {
+    const updated = await this.locked(tenant.id, async (tx) => {
+      const current = await this.fresh(tx, cita);
+      if (current.status === 'cancelada') throw new ConflictError('La cita está cancelada');
+      if (Date.parse(current.start) > this.clock().toMillis())
+        throw new ConflictError('La cita todavía no ha empezado');
+      await updateAppointment(tx, current, { status, pendingConfirmation: false });
+      const updated = { ...current, status, pendingConfirmation: false, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
+      await cancelReminders(tx, cita.id);
+      if (status === 'ausente') await recordMetric(tx, tenant.id, 'ausencia');
       return updated;
     });
     await this.afterCommit();

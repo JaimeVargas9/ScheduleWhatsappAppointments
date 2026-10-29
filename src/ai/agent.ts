@@ -12,6 +12,8 @@ import { privacyNotice, type TenantConfig } from '../tenants/schema.js';
 import { log } from '../util/log.js';
 import { checkReply, toWhatsApp } from './guard.js';
 import type { ChatMessage, LLMProvider } from './llm.js';
+import { recordMetric } from '../db/metrics.js';
+import { fitHistory, promptBudget } from './context.js';
 import { buildSystemPrompt } from './prompt.js';
 import { TOOL_DEFINITIONS, runTool } from './tools/index.js';
 
@@ -38,6 +40,8 @@ export type AgentDeps = {
   historyMessages: number;
   // Model/tool round trips per client message (REN-01: fewer steps, less time and load).
   maxSteps?: number;
+  // The model's context window (OLLAMA_NUM_CTX), to keep the prompt inside it (COM-01).
+  numCtx?: number;
 };
 
 function toChat(m: Message): ChatMessage {
@@ -84,13 +88,17 @@ export async function runAgent(
     await messagesAfter(db, conversationId, conv.summarizedUpTo),
     deps.historyMessages,
   );
-  const messages: ChatMessage[] = [
-    {
-      role: 'system',
-      content: conv.summary ? `${system}\n\nResumen de la conversación anterior: ${conv.summary}` : system,
-    },
-    ...history.map(toChat),
-  ];
+  const systemContent = conv.summary
+    ? `${system}\n\nResumen de la conversación anterior: ${conv.summary}`
+    : system;
+  const budget = promptBudget(systemContent, TOOL_DEFINITIONS, deps.numCtx ?? 8192);
+  const fitted = fitHistory(history.map(toChat), budget.available);
+  if (fitted.dropped)
+    log.warn(
+      { tenant: tenant.id, dropped: fitted.dropped, systemTokens: budget.fixed },
+      'Historial recortado para no pasar del contexto del modelo',
+    );
+  const messages: ChatMessage[] = [{ role: 'system', content: systemContent }, ...fitted.kept];
   const ctx = { tenant, db, booking, conversationId, phone, userText: input.text, handoff: input.handoff };
   const firstReply = !conv.summary && !history.some((m) => m.role === 'assistant');
   // EU AI Act notice on the first reply; GDPR notice (LEG-01) until the client has been informed once.
@@ -141,6 +149,11 @@ export async function runAgent(
     });
     for (const call of reply.toolCalls) {
       const result = await runTool(call.name, call.arguments, ctx);
+      await recordMetric(
+        db,
+        tenant.id,
+        result.startsWith('{"error"') ? 'herramienta_error' : 'herramienta_ok',
+      );
       await addMessage(db, { conversationId, role: 'tool', content: result, toolName: call.name });
       messages.push({ role: 'tool', content: result, tool_name: call.name });
     }

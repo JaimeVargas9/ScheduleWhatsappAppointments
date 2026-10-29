@@ -30,7 +30,12 @@ import {
   updateConversation,
 } from '../db/repos.js';
 import type { Google } from '../google/index.js';
+import { promptBudget } from '../ai/context.js';
+import { buildSystemPrompt } from '../ai/prompt.js';
+import { TOOL_DEFINITIONS } from '../ai/tools/index.js';
 import { eraseClient, exportClient, exportTenant, offboardTenant } from '../legal/gdpr.js';
+import { rescheduleTenantReminders } from '../reminders/reminders.js';
+import { tenantStats } from './stats.js';
 import type { HealthMonitor } from '../ops/health.js';
 import { SHEET_HEADER } from '../google/sheets.js';
 import { retryFailed, syncCounts, syncStates } from '../sync/outbox.js';
@@ -95,6 +100,8 @@ export type AdminDeps = {
   model: string;
   security?: Partial<SecurityOptions>;
   health?: Pick<HealthMonitor, 'last' | 'check'>;
+  // OLLAMA_NUM_CTX, to warn when a business' configuration makes the prompt too long (COM-01).
+  numCtx?: number;
 };
 
 type Env = { Variables: { user: PublicUser; secureHeadersNonce?: string } };
@@ -456,7 +463,46 @@ export function createAdminApp(deps: AdminDeps) {
     if (config.id !== current.id) throw new ValidationError('No se puede cambiar el id de un negocio');
     await saveTenant(db, config);
     await sessions.sync([config]);
+    if (JSON.stringify(config.recordatorios) !== JSON.stringify(current.recordatorios))
+      await rescheduleTenantReminders(db, config);
     return c.json(config);
+  });
+
+  // COM-01: how much of the model's context the business configuration takes.
+  app.get('/api/tenants/:id/prompt-size', async (c) => {
+    const t = await tenantOr404(c);
+    const numCtx = deps.numCtx ?? 8192;
+    const system = buildSystemPrompt(t, {
+      now: DateTime.now(),
+      clientName: null,
+      phone: '34600000000',
+      citas: [],
+    });
+    const { fixed, available } = promptBudget(system, TOOL_DEFINITIONS, numCtx);
+    const porcentaje = Math.round((fixed / numCtx) * 100);
+    return c.json({
+      tokens: fixed,
+      numCtx,
+      porcentaje,
+      aviso:
+        available < numCtx * 0.25
+          ? `La configuración de este negocio ocupa ~${porcentaje}% de la memoria del modelo (${fixed} de ${numCtx} tokens): queda poco sitio para la conversación y se recortarán mensajes antiguos. Acorta la información del asistente o sube OLLAMA_NUM_CTX.`
+          : null,
+    });
+  });
+
+  app.get('/api/tenants/:id/stats', async (c) => {
+    const t = await tenantOr404(c);
+    const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha no válida');
+    const now = DateTime.now().setZone(t.zona_horaria);
+    const from = DateTime.fromISO(day.parse(c.req.query('desde') ?? now.minus({ days: 30 }).toISODate()), {
+      zone: t.zona_horaria,
+    }).startOf('day');
+    const to = DateTime.fromISO(day.parse(c.req.query('hasta') ?? now.toISODate()), {
+      zone: t.zona_horaria,
+    }).endOf('day');
+    if (to < from) throw new ValidationError('La fecha final es anterior a la inicial');
+    return c.json(await tenantStats(db, t.id, from.toJSDate(), to.toJSDate()));
   });
 
   app.get('/api/tenants/:id/whatsapp', async (c) => c.json(await sessions.status((await tenantOr404(c)).id)));
@@ -564,6 +610,14 @@ export function createAdminApp(deps: AdminDeps) {
       : null;
     const final = aviso && !aviso.sent ? await booking.confirm(t, r.cita, { byClient: false }) : r.cita;
     return c.json({ cita: final, aviso });
+  });
+
+  app.post('/api/tenants/:id/appointments/:aid/status', async (c) => {
+    const t = await tenantOr404(c);
+    const cita = await getAppointment(db, t.id, c.req.param('aid'));
+    if (!cita) throw new NotFoundError('Cita no encontrada');
+    const { status } = z.object({ status: z.enum(['completada', 'ausente']) }).parse(await c.req.json());
+    return c.json({ cita: await booking.markAttendance(t, cita, status) });
   });
 
   app.get('/api/tenants/:id/sheet', async (c) => {

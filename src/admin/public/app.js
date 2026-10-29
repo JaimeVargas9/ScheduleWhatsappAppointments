@@ -162,6 +162,7 @@ const ROUTES = {
   whatsapp: whatsapp,
   actividad: activity,
   cuenta: account,
+  estadisticas: stats,
 };
 
 async function route() {
@@ -443,6 +444,8 @@ async function loadSyncBox(alive) {
 
 function appointmentStatus(a) {
   if (a.status === 'cancelada') return ['bad', 'Cancelada'];
+  if (a.status === 'completada') return ['ok', 'Vino a la cita'];
+  if (a.status === 'ausente') return ['bad', 'No se presentó'];
   if (a.pendingConfirmation) return ['warn', 'Esperando respuesta del cliente'];
   if (a.status === 'reprogramada') return ['info', 'Cambiada de hora'];
   return ['ok', 'Confirmada'];
@@ -457,7 +460,9 @@ function avisoText(aviso, done) {
 
 function openAppointment(a) {
   const [cls, text] = appointmentStatus(a);
-  const active = a.status !== 'cancelada';
+  const open = a.status === 'confirmada' || a.status === 'reprogramada';
+  const past = Date.parse(a.start) <= Date.now();
+  const active = open && !past;
   const localDate = (iso) =>
     fmt(iso, { year: 'numeric', month: '2-digit', day: '2-digit' }).split('/').reverse().join('-');
   const today = localDate(new Date().toISOString());
@@ -485,8 +490,30 @@ function openAppointment(a) {
              <button class="btn btn-danger btn-block" data-mode="cancel">${icon('x')}Cancelar cita</button>
            </div>
            <div id="appt-panel"></div>`
-        : ''
+        : open
+          ? `<div class="drawer-actions">
+               <button class="btn btn-block" data-attendance="completada">${icon('check')}Vino a la cita</button>
+               <button class="btn btn-secondary btn-block" data-attendance="ausente">${icon('x')}No se presentó</button>
+             </div>`
+          : ''
     }`);
+  document.querySelectorAll('[data-attendance]').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api(`/api/tenants/${state.tenant}/appointments/${a.id}/status`, {
+          method: 'POST',
+          body: JSON.stringify({ status: b.dataset.attendance }),
+        });
+        toast('Anotado.');
+        closeDrawer();
+        state.calendar?.refetchEvents();
+      } catch (err) {
+        toast(err.message, true);
+        b.disabled = false;
+      }
+    };
+  });
   if (!active) return;
 
   const panel = $('#appt-panel');
@@ -962,6 +989,7 @@ const SECTIONS = [
   ['asistente', 'Qué sabe el asistente'],
   ['profesionales', 'Equipo'],
   ['google', 'Google'],
+  ['recordatorios', 'Recordatorios'],
   ['privacidad', 'Privacidad y datos'],
 ];
 const TONOS = [
@@ -1195,6 +1223,17 @@ const SECTION_RENDER = {
     </div>`;
   },
 
+  recordatorios(d) {
+    const r = d.recordatorios;
+    return `<div class="form-grid">
+      <div class="full">${toggle('recordatorios.activo', r.activo, 'Enviar un recordatorio por WhatsApp antes de cada cita')}</div>
+      <label class="field"><span>Cuántas horas antes</span><input type="number" min="1" max="168" data-path="recordatorios.horas_antes" data-type="number" value="${esc(r.horas_antes)}" /></label>
+      <label class="field full"><span>Mensaje</span>${textarea('recordatorios.plantilla', r.plantilla, 'rows="3" maxlength="600"')}
+        <small>Puedes usar {{nombre}}, {{servicio}}, {{fecha}}, {{hora}}, {{modalidad}}, {{direccion}}, {{codigo}} y {{negocio}}. Si el cliente contesta CONFIRMAR o CANCELAR, el asistente lo gestiona.</small></label>
+      <p class="sub full" style="margin:0">Los mensajes automáticos salen de uno en uno y espaciados, para no parecer envíos masivos: WhatsApp puede bloquear números que mandan muchos mensajes seguidos.</p>
+    </div>`;
+  },
+
   privacidad(d) {
     const months = (path, value) =>
       `<input type="number" min="1" max="120" data-path="${path}" data-type="number" value="${esc(value)}" />`;
@@ -1266,6 +1305,7 @@ const SECTION_HELP = {
   asistente: 'Información que puede usar para responder dudas.',
   profesionales: 'Opcional, para negocios con varias personas.',
   google: 'Dónde se guardan las citas.',
+  recordatorios: 'Un WhatsApp automático antes de cada cita.',
   privacidad: 'Aviso a los clientes, cuánto se guardan sus datos y baja del negocio.',
 };
 
@@ -1300,6 +1340,15 @@ async function business(alive) {
     </div>`);
   SECTIONS.forEach(([id]) => renderSection(id));
   renderSavebar();
+  api(`/api/tenants/${state.tenant}/prompt-size`)
+    .then((p) => {
+      if (alive() && p.aviso)
+        $('#save-errors')?.insertAdjacentHTML(
+          'beforebegin',
+          `<div class="notice warn">${icon('sparkle')}<div>${esc(p.aviso)}</div></div>`,
+        );
+    })
+    .catch(() => undefined);
 
   view.querySelectorAll('[data-jump]').forEach(
     (a) =>
@@ -1808,4 +1857,41 @@ async function account(alive) {
       }
     };
   });
+}
+
+/* ---------------- Estadísticas ---------------- */
+
+async function stats(alive) {
+  const t = current();
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  const iso = (d) => new Intl.DateTimeFormat('sv-SE', { timeZone: t.zona_horaria }).format(d);
+  const hasta = params.get('hasta') || iso(new Date());
+  const desde = params.get('desde') || iso(new Date(Date.now() - 30 * 864e5));
+  const s = await api(`/api/tenants/${state.tenant}/stats?desde=${desde}&hasta=${hasta}`);
+  if (!alive()) return;
+  const card = (label, value, help = '') =>
+    `<div class="card card-pad stat"><span class="label">${label}</span><b>${value}</b>${help ? `<small class="muted">${help}</small>` : ''}</div>`;
+  const secs = s.respuestaMediaMs === null ? '—' : `${(s.respuestaMediaMs / 1000).toFixed(1)} s`;
+  setView(`
+    <div class="page-head"><div><h1>Estadísticas</h1><p class="sub">${esc(t.nombre)}. Solo recuentos: aquí no aparece ningún dato de clientes.</p></div></div>
+    <form class="card card-pad stats-range" id="range">
+      <label class="field"><span>Desde</span><input type="date" name="desde" value="${esc(desde)}" required /></label>
+      <label class="field"><span>Hasta</span><input type="date" name="hasta" value="${esc(hasta)}" required /></label>
+      <button class="btn" type="submit">Ver</button>
+    </form>
+    <div class="stats-grid">
+      ${card('Citas creadas por el asistente', s.citasCreadas)}
+      ${card('Canceladas', s.canceladas)}
+      ${card('Cambiadas de día u hora', s.reprogramadas)}
+      ${card('Derivadas a una persona', s.derivadas)}
+      ${card('No se presentaron', s.ausencias, 'Las que marcas en la agenda como «No se presentó».')}
+      ${card('Conversaciones abandonadas', s.conversacionesAbandonadas, 'Escribieron, no reservaron y llevan más de un día sin contestar.')}
+      ${card('Tiempo medio de respuesta', secs)}
+      ${card('Errores de herramientas', s.herramientas.tasaError === null ? '—' : `${s.herramientas.tasaError}%`, `${s.herramientas.error} de ${s.herramientas.ok + s.herramientas.error} consultas internas del asistente.`)}
+    </div>`);
+  $('#range').onsubmit = (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    location.hash = `#/estadisticas?desde=${f.get('desde')}&hasta=${f.get('hasta')}`;
+  };
 }

@@ -46,7 +46,8 @@ Reglas:
 14. Las fechas que pases a las herramientas van en formato AAAA-MM-DD o AAAA-MM-DDTHH:MM (hora local del negocio). Calcula "mañana", "el jueves", etc. a partir de la fecha actual de arriba.
 15. Si una herramienta devuelve un error, corrige los datos y vuelve a intentarlo, o pregunta al cliente lo que falte.
 16. La cita NO existe hasta que crear_cita responde "creada": true. En cuanto tengas servicio, modalidad, hueco libre comprobado, nombre y el sí del cliente, tu siguiente paso es llamar a crear_cita, no escribir un texto. No digas "reservada", "confirmada" ni "te espero" antes de eso.
-17. Si una cita aparece como PENDIENTE DE CONFIRMAR, es porque el negocio la ha cambiado de día u hora y le ha preguntado al cliente si le viene bien. Si el cliente acepta, llama a confirmar_cita con su id y confírmale el día y la hora. Si no puede, pregúntale qué día y hora prefiere, llama a consultar_disponibilidad, ofrécele huecos reales y, cuando elija uno, llama a reprogramar_cita con ese id. Si quiere anularla, usa cancelar_cita.`;
+17. Si una cita aparece como PENDIENTE DE CONFIRMAR, es porque el negocio la ha cambiado de día u hora y le ha preguntado al cliente si le viene bien. Si el cliente acepta, llama a confirmar_cita con su id y confírmale el día y la hora. Si no puede, pregúntale qué día y hora prefiere, llama a consultar_disponibilidad, ofrécele huecos reales y, cuando elija uno, llama a reprogramar_cita con ese id. Si quiere anularla, usa cancelar_cita.
+18. Si el cliente contesta a un recordatorio de cita con CONFIRMAR (o algo parecido), agradéceselo y recuérdale el día y la hora. Si contesta CANCELAR, usa ver_citas_cliente y cancelar_cita con esa cita, y ofrécele buscar otro hueco.`;
 
 const NOMBRE_DIA: Record<(typeof DIAS)[number], string> = {
   lunes: 'Lunes',

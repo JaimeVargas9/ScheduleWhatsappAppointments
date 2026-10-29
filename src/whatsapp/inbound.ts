@@ -12,6 +12,7 @@ import {
 import type { TenantConfig } from '../tenants/schema.js';
 import { log, maskPhone } from '../util/log.js';
 import { runExclusive } from '../util/queue.js';
+import { recordMetric } from '../db/metrics.js';
 import type { Inbound } from './jid.js';
 import { DeadlineError, truncate, withDeadline, type InboundLimits } from './limits.js';
 
@@ -134,6 +135,7 @@ export async function handleInbound(
     }
 
     const handoff = async (reason: string) => {
+      await recordMetric(db, tenant.id, 'derivada');
       await updateConversation(db, conv.id, {
         handoff: true,
         handoffReason: reason,
@@ -158,6 +160,7 @@ export async function handleInbound(
     };
 
     await transport.typing(msg.chatJid, true).catch(() => undefined);
+    const started = Date.now();
     try {
       // The deadline covers the wait for a free model slot and the whole agent run.
       const [reply] = await Promise.all([
@@ -177,6 +180,7 @@ export async function handleInbound(
         msg.chatJid,
         truncated ? `${TOO_LONG}\n\n${reply}` : reply,
       );
+      await recordMetric(db, tenant.id, 'respuesta_ms', Date.now() - started);
       await withDeadline(limits.deadlineMs, (signal) =>
         limits.llm.run(() => summarizeIfNeeded(deps, conv.id, signal), signal),
       ).catch((e) => log.warn({ err: (e as Error).message }, 'No se pudo resumir la conversación'));

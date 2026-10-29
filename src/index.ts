@@ -16,6 +16,8 @@ import { fromRoot } from './util/paths.js';
 import { randomHumanDelay } from './whatsapp/inbound.js';
 import { RateLimiter, Semaphore } from './whatsapp/limits.js';
 import { SessionManager } from './whatsapp/manager.js';
+import { SendQueue } from './whatsapp/send-queue.js';
+import { ReminderWorker } from './reminders/reminders.js';
 
 const config = env();
 log.level = config.LOG_LEVEL;
@@ -62,6 +64,7 @@ const sessions = new SessionManager({
   booking,
   historyMessages: config.HISTORY_MESSAGES,
   maxSteps: config.AGENT_MAX_STEPS,
+  numCtx: config.OLLAMA_NUM_CTX,
   limits: {
     maxChars: config.MAX_INBOUND_CHARS,
     rate: new RateLimiter(config.RATE_LIMIT_PER_MINUTE, config.RATE_LIMIT_PER_HOUR),
@@ -72,6 +75,7 @@ const sessions = new SessionManager({
   humanDelay: randomHumanDelay(),
   sessionsDir: config.SESSIONS_DIR,
   getTenant: (id) => getTenant(db, id),
+  proactive: new SendQueue(),
   onEvent: (e) => {
     const key = `whatsapp:${e.tenant}`;
     if (e.kind === 'conectado')
@@ -112,7 +116,18 @@ const security = {
   trustProxy: config.TRUST_PROXY,
 };
 const servers = startAdmin(
-  { db, google, booking, llm, sessions, sync, model: config.OLLAMA_MODEL, security, health },
+  {
+    db,
+    google,
+    booking,
+    llm,
+    sessions,
+    sync,
+    model: config.OLLAMA_MODEL,
+    security,
+    health,
+    numCtx: config.OLLAMA_NUM_CTX,
+  },
   config.PORT,
 );
 log.info(`Panel de control: http://localhost:${config.PORT}`);
@@ -122,6 +137,12 @@ if (!tenants.length) log.warn('No hay negocios. Ejecuta "npm run seed" o crea un
 await sessions.sync(tenants);
 sync.start();
 health.start();
+const remindersWorker = new ReminderWorker(
+  db,
+  (id) => getTenant(db, id),
+  (tenant, phone, text) => sessions.notify(tenant.id, phone, text),
+);
+remindersWorker.start();
 const housekeeping = setInterval(
   () => void purgeExpiredSessions(db, security).catch(() => undefined),
   3_600_000,
@@ -165,6 +186,7 @@ async function shutdown(signal: string) {
         },
       },
       { name: 'terminar la sincronización en curso', run: () => sync.stop() },
+      { name: 'terminar los recordatorios en curso', run: () => remindersWorker.stop() },
       {
         name: 'cerrar el panel',
         run: () => Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve())))),

@@ -5,6 +5,10 @@ export const DEFAULT_PRIVACY_NOTICE =
   'ℹ️ {{negocio}} usa tu nombre, tu teléfono y lo que escribas aquí solo para gestionar tus citas. ' +
   'Puedes pedir verlos, corregirlos o borrarlos escribiendo a este mismo chat. Más información: {{url}}';
 
+export const DEFAULT_REMINDER_TEMPLATE =
+  'Hola {{nombre}}, te recordamos tu cita de {{servicio}} el {{fecha}} a las {{hora}} ({{modalidad}}). ' +
+  'Si todo está bien, responde CONFIRMAR; si no puedes venir, responde CANCELAR.';
+
 export const DIAS = ['lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado', 'domingo'] as const;
 export type Dia = (typeof DIAS)[number];
 
@@ -109,6 +113,13 @@ export const tenantConfigSchema = z
       z.url('URL no válida').optional(),
     ),
     aviso_privacidad: z.string().trim().max(600).default(DEFAULT_PRIVACY_NOTICE),
+    recordatorios: z
+      .object({
+        activo: z.boolean().default(false),
+        horas_antes: z.number().int().min(1).max(168).default(24),
+        plantilla: z.string().trim().min(10).max(600).default(DEFAULT_REMINDER_TEMPLATE),
+      })
+      .default({ activo: false, horas_antes: 24, plantilla: DEFAULT_REMINDER_TEMPLATE }),
     // LEG-02: how long client data is kept.
     conservacion: z
       .object({

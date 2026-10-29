@@ -23,6 +23,7 @@ import {
   type Transport,
 } from './inbound.js';
 import { normalizeMessage, userOf, type OwnIdentity } from './jid.js';
+import type { SendQueue } from './send-queue.js';
 
 export type WaStatus = 'desconectado' | 'conectando' | 'esperando_qr' | 'conectado' | 'sesion_cerrada';
 
@@ -54,6 +55,7 @@ export class SessionManager {
       getTenant: (id: string) => Promise<TenantConfig | undefined>;
       // OPS-04: connection changes, so the owner can be alerted.
       onEvent?: (e: WaEvent) => void;
+      proactive?: SendQueue;
     },
   ) {}
 
@@ -105,8 +107,12 @@ export class SessionManager {
   async notify(tenantId: string, phone: string, text: string): Promise<NotifyResult> {
     const tenant = await this.deps.getTenant(tenantId);
     if (!tenant) return { sent: false, reason: 'el negocio no existe' };
-    const connected = this.sessions.get(tenantId)?.status === 'conectado';
-    return notifyClient(this.deps, tenant, phone, text, connected ? this.transport(tenantId) : undefined);
+    const send = () => {
+      const connected = this.sessions.get(tenantId)?.status === 'conectado';
+      return notifyClient(this.deps, tenant, phone, text, connected ? this.transport(tenantId) : undefined);
+    };
+    // NEG-02: messages the bot starts itself are spaced out per business.
+    return this.deps.proactive ? this.deps.proactive.run(tenantId, send) : send();
   }
 
   stop(tenantId: string): void {
