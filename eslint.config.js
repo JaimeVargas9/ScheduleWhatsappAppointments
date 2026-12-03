@@ -2,7 +2,7 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['node_modules', 'drizzle', 'sessions', 'data'] },
+  { ignores: ['node_modules', 'drizzle', 'sessions', 'data', 'dist', 'coverage', 'logs'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -19,6 +19,7 @@ export default tseslint.config(
         URLSearchParams: 'readonly',
         localStorage: 'readonly',
         confirm: 'readonly',
+        prompt: 'readonly',
         alert: 'readonly',
         console: 'readonly',
         URL: 'readonly',
@@ -28,6 +29,12 @@ export default tseslint.config(
         Intl: 'readonly',
         navigator: 'readonly',
       },
+    },
+  },
+  {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: {
+      globals: { process: 'readonly', console: 'readonly', Buffer: 'readonly', URL: 'readonly' },
     },
   },
   {

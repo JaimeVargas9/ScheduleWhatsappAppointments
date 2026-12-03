@@ -5,13 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Agendo · Entrar</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      href="/fonts/plus-jakarta-sans-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
     />
     <link rel="stylesheet" href="/login.css" />
+    <script src="/login.js" defer></script>
   </head>
   <body class="login-page">
     <main class="card login">
@@ -29,12 +31,12 @@
           ><span>Contraseña</span
           ><input name="password" type="password" autocomplete="current-password" required
         /></label>
-        <p class="error" id="error" role="alert">El usuario o la contraseña no son correctos.</p>
+        <p class="error" id="error" role="alert">
+          El usuario o la contraseña no son correctos, o ha habido demasiados intentos. Si es así, espera unos
+          minutos.
+        </p>
         <button class="btn btn-block" type="submit">Entrar</button>
       </form>
     </main>
-    <script>
-      if (location.search.includes('error')) document.getElementById('error').classList.add('show');
-    </script>
   </body>
 </html>

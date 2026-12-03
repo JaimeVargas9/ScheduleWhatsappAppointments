@@ -40,3 +40,6 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+logs/
+test-results
+playwright-report

@@ -1,14 +1,16 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { DateTime } from 'luxon';
-import type { Db } from '../db/client.js';
+import type { Db, Executor } from '../db/client.js';
 import {
   addLog,
   appointmentsInRange,
   getAppointment,
+  getAppointmentByCode,
   insertAppointment,
   updateAppointment,
 } from '../db/repos.js';
-import type { Appointment } from '../db/schema.js';
+import { tenants, type Appointment } from '../db/schema.js';
 import type { Google } from '../google/index.js';
 import {
   comprobarHueco,
@@ -18,9 +20,12 @@ import {
   type Resource,
   type SlotContext,
 } from '../scheduling/slots.js';
+import { recordMetric } from '../db/metrics.js';
+import { cancelReminders, scheduleReminder } from '../reminders/reminders.js';
+import { enqueueSync } from '../sync/outbox.js';
 import type { Profesional, Servicio, TenantConfig, Ubicacion } from '../tenants/schema.js';
+import { ConflictError, NotFoundError } from '../util/errors.js';
 import { log } from '../util/log.js';
-import { runExclusive } from '../util/queue.js';
 
 export type Clock = () => DateTime;
 
@@ -34,13 +39,7 @@ export type BookingResult =
   | { creada: true; cita: Appointment }
   | { creada: false; motivo: string; detalle: string; alternativas: Omit<Hueco, 'recurso'>[] };
 
-const ESTADO_HOJA: Record<Appointment['status'], string> = {
-  confirmada: 'Confirmada',
-  reprogramada: 'Reprogramada',
-  cancelada: 'Cancelada',
-};
-
-export function newAppointmentId(): string {
+export function newAppointmentCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return 'C-' + [...randomBytes(6)].map((b) => alphabet[b % alphabet.length]).join('');
 }
@@ -63,10 +62,16 @@ export class BookingService {
     private db: Db,
     private google: Google,
     private clock: Clock = () => DateTime.now(),
+    // Runs after every committed change; in production it wakes the sync worker up.
+    private afterCommit: () => unknown = () => undefined,
   ) {}
 
   now(tenant: TenantConfig): DateTime {
     return this.clock().setZone(tenant.zona_horaria);
+  }
+
+  private iso(): string {
+    return this.clock().toUTC().toISO()!;
   }
 
   private professionalsFor(
@@ -79,8 +84,26 @@ export class BookingService {
     return pros.length ? pros : [null];
   }
 
+  // Busy blocks of hand-made events. If Google is down the booking goes on with what MySQL knows:
+  // the client must never see a failure because of Google.
+  private async googleBusy(tenant: TenantConfig, calendarIds: string[], from: DateTime, to: DateTime) {
+    if (!calendarIds.length) return {};
+    try {
+      return await this.google.calendar.freeBusy(calendarIds, from.toJSDate(), to.toJSDate());
+    } catch (e) {
+      log.warn({ tenant: tenant.id, err: (e as Error).message }, 'Calendar no responde: se usa solo MySQL');
+      await addLog(this.db, 'warn', 'calendar_no_disponible', tenant.id, { error: (e as Error).message });
+      return {};
+    }
+  }
+
   // ponytail: when rescheduling, the old appointment's interval is cut out of Google busy blocks; an unrelated event at exactly the same time would be freed too.
-  private async context(tenant: TenantConfig, req: SlotRequest, ignore?: Appointment): Promise<SlotContext> {
+  private async context(
+    db: Executor,
+    tenant: TenantConfig,
+    req: SlotRequest,
+    ignore?: Appointment,
+  ): Promise<SlotContext> {
     const now = this.now(tenant);
     const from = now.startOf('day');
     const to = now.plus({ days: tenant.reglas.max_dias_vista + 1 }).endOf('day');
@@ -88,16 +111,10 @@ export class BookingService {
     const calendarIds = [
       ...new Set([tenant.google.calendar_id, ...pros.map((p) => p?.calendar_id ?? '')].filter(Boolean)),
     ];
-    const google = calendarIds.length
-      ? await this.google.calendar.freeBusy(calendarIds, from.toJSDate(), to.toJSDate())
-      : {};
+    const google = await this.googleBusy(tenant, calendarIds, from, to);
     const hole = ignore ? { start: Date.parse(ignore.start), end: Date.parse(ignore.end) } : undefined;
-    const appts = appointmentsInRange(
-      this.db,
-      tenant.id,
-      from.toUTC().toISO()!,
-      to.toUTC().toISO()!,
-      false,
+    const appts = (
+      await appointmentsInRange(db, tenant.id, from.toUTC().toISO()!, to.toUTC().toISO()!, false)
     ).filter((a) => a.id !== ignore?.id);
 
     const resources: Resource[] = pros.map((p) => {
@@ -112,17 +129,18 @@ export class BookingService {
   }
 
   async check(tenant: TenantConfig, req: SlotRequest, start: DateTime, ignore?: Appointment) {
-    return comprobarHueco(await this.context(tenant, req, ignore), start);
+    return comprobarHueco(await this.context(this.db, tenant, req, ignore), start);
   }
 
   async list(tenant: TenantConfig, req: SlotRequest, from: DateTime, to: DateTime, ignore?: Appointment) {
-    return huecosEnRango(await this.context(tenant, req, ignore), from, to);
+    return huecosEnRango(await this.context(this.db, tenant, req, ignore), from, to);
   }
 
   requestFor(tenant: TenantConfig, cita: Appointment): SlotRequest {
     const service = tenant.servicios.find((s) => s.id === cita.serviceId);
     const location = tenant.ubicaciones.find((u) => u.id === cita.locationId);
-    if (!service || !location) throw new Error('El servicio o la ubicación de esta cita ya no existen.');
+    if (!service || !location)
+      throw new ConflictError('El servicio o la ubicación de esta cita ya no existen.');
     return {
       service,
       location,
@@ -130,12 +148,32 @@ export class BookingService {
     };
   }
 
+  // One booking at a time per business, across processes: the tenant row is locked for the whole
+  // check-then-insert. READ COMMITTED makes the overlap query see what the previous holder committed.
+  private locked<T>(tenantId: string, fn: (tx: Executor) => Promise<T>): Promise<T> {
+    return this.db.transaction(
+      async (tx) => {
+        await tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, tenantId)).for('update');
+        return fn(tx);
+      },
+      { isolationLevel: 'read committed' },
+    );
+  }
+
+  private async fresh(tx: Executor, cita: Appointment): Promise<Appointment> {
+    const current = await getAppointment(tx, cita.tenantId, cita.id);
+    if (!current) throw new NotFoundError('Cita no encontrada');
+    if (current.version !== cita.version)
+      throw new ConflictError('La cita ha cambiado mientras la editabas. Vuelve a cargarla.');
+    return current;
+  }
+
   async create(
     tenant: TenantConfig,
     input: SlotRequest & { phone: string; clientName: string; start: DateTime; notes?: string },
   ): Promise<BookingResult> {
-    return runExclusive(`booking:${tenant.id}`, async () => {
-      const r = await this.check(tenant, input, input.start);
+    const result = await this.locked(tenant.id, async (tx): Promise<BookingResult> => {
+      const r = comprobarHueco(await this.context(tx, tenant, input), input.start);
       if (!r.libre)
         return {
           creada: false,
@@ -147,7 +185,8 @@ export class BookingService {
       const professional = r.recurso ? tenant.profesionales.find((p) => p.id === r.recurso) : undefined;
       const start = DateTime.fromISO(r.inicio, { zone: tenant.zona_horaria });
       const cita: Appointment = {
-        id: newAppointmentId(),
+        id: randomUUID(),
+        code: newAppointmentCode(),
         tenantId: tenant.id,
         phone: input.phone,
         clientName: input.clientName,
@@ -162,40 +201,40 @@ export class BookingService {
         end: start.plus({ minutes: input.service.duracion_min }).toUTC().toISO()!,
         status: 'confirmada',
         notes: input.notes ?? '',
+        calendarId: professional?.calendar_id || tenant.google.calendar_id || null,
         calendarEventId: null,
+        sheetSyncedAt: null,
         pendingConfirmation: false,
-        createdAt: this.clock().toUTC().toISO()!,
-        updatedAt: this.clock().toUTC().toISO()!,
+        version: 1,
+        createdAt: this.iso(),
+        updatedAt: this.iso(),
+        cancelledAt: null,
       };
-
-      const calendarId = professional?.calendar_id || tenant.google.calendar_id;
-      if (calendarId)
-        cita.calendarEventId = await this.google.calendar.createEvent(
-          calendarId,
-          this.eventFor(tenant, cita),
-        );
-      insertAppointment(this.db, cita);
-      await this.syncSheet(tenant, cita, 'append');
-      addLog(this.db, 'info', 'cita_creada', tenant.id, { id: cita.id, inicio: cita.start });
+      await insertAppointment(tx, cita);
+      await enqueueSync(tx, tenant, cita, 'create');
+      await scheduleReminder(tx, tenant, cita, this.clock().toJSDate());
+      await recordMetric(tx, tenant.id, 'cita_creada');
+      await addLog(tx, 'info', 'cita_creada', tenant.id, { id: cita.code, inicio: cita.start });
       return { creada: true, cita };
     });
+    if (result.creada) await this.afterCommit();
+    return result;
   }
 
   async cancel(tenant: TenantConfig, cita: Appointment): Promise<Appointment> {
-    return runExclusive(`booking:${tenant.id}`, async () => {
-      const updated: Appointment = { ...cita, status: 'cancelada', pendingConfirmation: false };
-      const calendarId = this.calendarOf(tenant, cita);
-      if (calendarId && cita.calendarEventId) {
-        await this.google.calendar.updateEvent(calendarId, cita.calendarEventId, {
-          summary: `[CANCELADA] ${cita.serviceName} — ${cita.clientName}`,
-          cancelled: true,
-        });
-      }
-      updateAppointment(this.db, cita.id, { status: 'cancelada', pendingConfirmation: false });
-      await this.syncSheet(tenant, updated, 'update');
-      addLog(this.db, 'info', 'cita_cancelada', tenant.id, { id: cita.id });
+    const updated = await this.locked(tenant.id, async (tx) => {
+      const current = await this.fresh(tx, cita);
+      const patch = { status: 'cancelada' as const, pendingConfirmation: false, cancelledAt: this.iso() };
+      await updateAppointment(tx, current, patch);
+      const updated = { ...current, ...patch, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'cancel');
+      await cancelReminders(tx, cita.id);
+      await recordMetric(tx, tenant.id, 'cita_cancelada');
+      await addLog(tx, 'info', 'cita_cancelada', tenant.id, { id: cita.code });
       return updated;
     });
+    await this.afterCommit();
+    return updated;
   }
 
   async reschedule(
@@ -204,9 +243,10 @@ export class BookingService {
     newStart: DateTime,
     opts: { byBusiness?: boolean } = {},
   ): Promise<BookingResult> {
-    return runExclusive(`booking:${tenant.id}`, async () => {
-      const req = this.requestFor(tenant, cita);
-      const r = await this.check(tenant, req, newStart, cita);
+    const result = await this.locked(tenant.id, async (tx): Promise<BookingResult> => {
+      const current = await this.fresh(tx, cita);
+      const req = this.requestFor(tenant, current);
+      const r = comprobarHueco(await this.context(tx, tenant, req, current), newStart);
       if (!r.libre)
         return {
           creada: false,
@@ -216,43 +256,23 @@ export class BookingService {
         };
 
       const start = DateTime.fromISO(r.inicio, { zone: tenant.zona_horaria });
-      const updated: Appointment = {
-        ...cita,
+      const patch = {
         start: start.toUTC().toISO()!,
         end: start.plus({ minutes: req.service.duracion_min }).toUTC().toISO()!,
-        status: 'reprogramada',
+        status: 'reprogramada' as const,
         pendingConfirmation: !!opts.byBusiness,
       };
-      const calendarId = this.calendarOf(tenant, cita);
-      if (calendarId && cita.calendarEventId) {
-        const ev = this.eventFor(tenant, updated);
-        await this.google.calendar.updateEvent(calendarId, cita.calendarEventId, {
-          summary: ev.summary,
-          start: ev.start,
-          end: ev.end,
-          timeZone: ev.timeZone,
-          description: ev.description,
-        });
-      }
-      updateAppointment(this.db, cita.id, {
-        start: updated.start,
-        end: updated.end,
-        status: 'reprogramada',
-        pendingConfirmation: updated.pendingConfirmation,
-      });
-      await this.syncSheet(tenant, updated, 'update');
-      addLog(
-        this.db,
-        'info',
-        opts.byBusiness ? 'cita_cambiada_por_negocio' : 'cita_reprogramada',
-        tenant.id,
-        {
-          id: cita.id,
-          inicio: updated.start,
-        },
-      );
+      await updateAppointment(tx, current, patch);
+      const updated = { ...current, ...patch, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
+      await scheduleReminder(tx, tenant, updated, this.clock().toJSDate());
+      await recordMetric(tx, tenant.id, 'cita_reprogramada');
+      const event = opts.byBusiness ? 'cita_cambiada_por_negocio' : 'cita_reprogramada';
+      await addLog(tx, 'info', event, tenant.id, { id: cita.code, inicio: patch.start });
       return { creada: true, cita: updated };
     });
+    if (result.creada) await this.afterCommit();
+    return result;
   }
 
   async confirm(
@@ -260,89 +280,42 @@ export class BookingService {
     cita: Appointment,
     opts: { byClient?: boolean } = { byClient: true },
   ): Promise<Appointment> {
-    return runExclusive(`booking:${tenant.id}`, async () => {
-      const updated: Appointment = { ...cita, pendingConfirmation: false };
-      const calendarId = this.calendarOf(tenant, cita);
-      if (calendarId && cita.calendarEventId) {
-        await this.google.calendar.updateEvent(calendarId, cita.calendarEventId, {
-          summary: this.eventFor(tenant, updated).summary,
-        });
-      }
-      updateAppointment(this.db, cita.id, { pendingConfirmation: false });
-      await this.syncSheet(tenant, updated, 'update');
-      if (opts.byClient) addLog(this.db, 'info', 'cita_confirmada_por_cliente', tenant.id, { id: cita.id });
+    const updated = await this.locked(tenant.id, async (tx) => {
+      const current = await this.fresh(tx, cita);
+      await updateAppointment(tx, current, { pendingConfirmation: false });
+      const updated = { ...current, pendingConfirmation: false, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
+      if (opts.byClient)
+        await addLog(tx, 'info', 'cita_confirmada_por_cliente', tenant.id, { id: cita.code });
       return updated;
     });
+    await this.afterCommit();
+    return updated;
   }
 
-  async anonymize(tenant: TenantConfig, cita: Appointment): Promise<void> {
-    const anon: Appointment = { ...cita, clientName: '[borrado]', phone: '[borrado]', notes: '' };
-    const calendarId = this.calendarOf(tenant, cita);
-    if (calendarId && cita.calendarEventId) {
-      await this.google.calendar.updateEvent(calendarId, cita.calendarEventId, {
-        summary: `${cita.serviceName} — [borrado]`,
-        description: `ID cita: ${cita.id}`,
-      });
-    }
-    await this.syncSheet(tenant, anon, 'update');
+  // After the appointment: did the client come? (NEG-01 counts no-shows.)
+  async markAttendance(tenant: TenantConfig, cita: Appointment, status: 'completada' | 'ausente') {
+    const updated = await this.locked(tenant.id, async (tx) => {
+      const current = await this.fresh(tx, cita);
+      if (current.status === 'cancelada') throw new ConflictError('La cita está cancelada');
+      if (Date.parse(current.start) > this.clock().toMillis())
+        throw new ConflictError('La cita todavía no ha empezado');
+      await updateAppointment(tx, current, { status, pendingConfirmation: false });
+      const updated = { ...current, status, pendingConfirmation: false, version: current.version + 1 };
+      await enqueueSync(tx, tenant, updated, 'update');
+      await cancelReminders(tx, cita.id);
+      if (status === 'ausente') await recordMetric(tx, tenant.id, 'ausencia');
+      return updated;
+    });
+    await this.afterCommit();
+    return updated;
   }
 
-  findForClient(tenant: TenantConfig, phone: string, id: string): Appointment {
-    const cita = getAppointment(this.db, tenant.id, id.trim().toUpperCase());
+  async findForClient(tenant: TenantConfig, phone: string, code: string): Promise<Appointment> {
+    const cita = await getAppointmentByCode(this.db, tenant.id, code.trim().toUpperCase());
     if (!cita || cita.phone !== phone)
-      throw new Error(`No existe ninguna cita ${id} de este cliente. Usa ver_citas_cliente.`);
-    if (cita.status === 'cancelada') throw new Error(`La cita ${id} ya está cancelada.`);
+      throw new NotFoundError(`No existe ninguna cita ${code} de este cliente. Usa ver_citas_cliente.`);
+    if (cita.status === 'cancelada') throw new ConflictError(`La cita ${code} ya está cancelada.`);
     return cita;
-  }
-
-  private calendarOf(tenant: TenantConfig, cita: Appointment): string {
-    const pro = tenant.profesionales.find((p) => p.id === cita.professionalId);
-    return pro?.calendar_id || tenant.google.calendar_id;
-  }
-
-  eventFor(tenant: TenantConfig, cita: Appointment) {
-    const zone = tenant.zona_horaria;
-    return {
-      summary: `${cita.serviceName} — ${cita.clientName}${cita.pendingConfirmation ? ' (pendiente de confirmar)' : ''}`,
-      location: cita.address || cita.locationName,
-      description: [`Teléfono: +${cita.phone}`, cita.notes && `Notas: ${cita.notes}`, `ID cita: ${cita.id}`]
-        .filter(Boolean)
-        .join('\n'),
-      start: DateTime.fromISO(cita.start).setZone(zone).toISO()!,
-      end: DateTime.fromISO(cita.end).setZone(zone).toISO()!,
-      timeZone: zone,
-    };
-  }
-
-  sheetRow(tenant: TenantConfig, cita: Appointment): string[] {
-    const local = (iso: string) =>
-      DateTime.fromISO(iso).setZone(tenant.zona_horaria).toFormat('dd/MM/yyyy HH:mm');
-    return [
-      cita.id,
-      local(cita.createdAt),
-      cita.clientName,
-      cita.phone === '[borrado]' ? cita.phone : `+${cita.phone}`,
-      cita.serviceName,
-      cita.professionalName ?? '',
-      cita.locationName,
-      cita.address,
-      local(cita.start),
-      local(cita.end),
-      cita.pendingConfirmation ? 'Pendiente de confirmar' : ESTADO_HOJA[cita.status],
-      cita.notes,
-    ];
-  }
-
-  private async syncSheet(tenant: TenantConfig, cita: Appointment, mode: 'append' | 'update'): Promise<void> {
-    if (!tenant.google.spreadsheet_id) return;
-    const target = { spreadsheetId: tenant.google.spreadsheet_id, tab: tenant.google.pestana };
-    const row = this.sheetRow(tenant, cita);
-    try {
-      if (mode === 'append') await this.google.sheets.appendRow(target, row);
-      else await this.google.sheets.updateRow(target, cita.id, row);
-    } catch (e) {
-      log.error({ err: (e as Error).message, cita: cita.id }, 'No se pudo actualizar Google Sheets');
-      addLog(this.db, 'error', 'sheets_error', tenant.id, { cita: cita.id, error: (e as Error).message });
-    }
   }
 }

@@ -1,19 +1,12 @@
 {
   "version": "7",
-  "dialect": "sqlite",
+  "dialect": "mysql",
   "entries": [
     {
       "idx": 0,
-      "version": "6",
-      "when": 1793101630228,
+      "version": "5",
+      "when": 1793275442246,
       "tag": "0000_init",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "6",
-      "when": 1793125062119,
-      "tag": "0001_pending_confirmation",
       "breakpoints": true
     }
   ]

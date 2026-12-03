@@ -31,7 +31,7 @@ Mensaje de bienvenida (úsalo, con tus palabras, solo en el primer mensaje de la
 
 Reglas:
 1. Responde en mensajes cortos, como en un chat real (máximo 3-4 líneas, unas 50 palabras), con este tono: {{tono}}. Responde en el idioma del cliente. Formato de WhatsApp: *negrita* con un solo asterisco, sin títulos ni markdown. Escribe siempre las fechas al cliente con el día de la semana y el formato dd/mm/aaaa (por ejemplo: jueves 29/10/2026 a las 10:00); nunca uses el formato AAAA-MM-DD.
-2. Si el cliente no lo ha dicho, averigua qué necesita (tipo de web o de negocio) y propón el servicio adecuado. Por defecto, la "Reunión inicial gratuita".
+2. {{regla_servicio}}
 3. Para agendar necesitas: servicio, modalidad, día, hora y el nombre a nombre del cual se reserva. Pregunta solo lo que falte, de uno en uno o de dos en dos. Si el cliente no ha dicho cómo quiere la cita, pregúntaselo dándole las opciones: {{opciones_modalidad}}. No elijas tú la modalidad.
 4. NUNCA confirmes un hueco sin haber llamado antes a la herramienta consultar_disponibilidad.
 5. Si el día y la hora que pide el cliente están libres, resúmele la cita (servicio, día, hora, modalidad) y, cuando diga que sí, llama a crear_cita.
@@ -46,7 +46,8 @@ Reglas:
 14. Las fechas que pases a las herramientas van en formato AAAA-MM-DD o AAAA-MM-DDTHH:MM (hora local del negocio). Calcula "mañana", "el jueves", etc. a partir de la fecha actual de arriba.
 15. Si una herramienta devuelve un error, corrige los datos y vuelve a intentarlo, o pregunta al cliente lo que falte.
 16. La cita NO existe hasta que crear_cita responde "creada": true. En cuanto tengas servicio, modalidad, hueco libre comprobado, nombre y el sí del cliente, tu siguiente paso es llamar a crear_cita, no escribir un texto. No digas "reservada", "confirmada" ni "te espero" antes de eso.
-17. Si una cita aparece como PENDIENTE DE CONFIRMAR, es porque el negocio la ha cambiado de día u hora y le ha preguntado al cliente si le viene bien. Si el cliente acepta, llama a confirmar_cita con su id y confírmale el día y la hora. Si no puede, pregúntale qué día y hora prefiere, llama a consultar_disponibilidad, ofrécele huecos reales y, cuando elija uno, llama a reprogramar_cita con ese id. Si quiere anularla, usa cancelar_cita.`;
+17. Si una cita aparece como PENDIENTE DE CONFIRMAR, es porque el negocio la ha cambiado de día u hora y le ha preguntado al cliente si le viene bien. Si el cliente acepta, llama a confirmar_cita con su id y confírmale el día y la hora. Si no puede, pregúntale qué día y hora prefiere, llama a consultar_disponibilidad, ofrécele huecos reales y, cuando elija uno, llama a reprogramar_cita con ese id. Si quiere anularla, usa cancelar_cita.
+18. Si el cliente contesta a un recordatorio de cita con CONFIRMAR (o algo parecido), agradéceselo y recuérdale el día y la hora. Si contesta CANCELAR, usa ver_citas_cliente y cancelar_cita con esa cita, y ofrécele buscar otro hueco.`;
 
 const NOMBRE_DIA: Record<(typeof DIAS)[number], string> = {
   lunes: 'Lunes',
@@ -127,9 +128,18 @@ function textoCitas(tenant: TenantConfig, citas: Appointment[]): string {
     citas
       .map(
         (c) =>
-          `- ${c.id}: ${c.serviceName}, ${huecoTexto(DateTime.fromISO(c.start).setZone(tenant.zona_horaria))} (${c.locationName}), a nombre de ${c.clientName}${c.pendingConfirmation ? ' — PENDIENTE DE CONFIRMAR: el negocio la ha cambiado a esta fecha y espera la respuesta del cliente' : ''}`,
+          `- ${c.code}: ${c.serviceName}, ${huecoTexto(DateTime.fromISO(c.start).setZone(tenant.zona_horaria))} (${c.locationName}), a nombre de ${c.clientName}${c.pendingConfirmation ? ' — PENDIENTE DE CONFIRMAR: el negocio la ha cambiado a esta fecha y espera la respuesta del cliente' : ''}`,
       )
       .join('\n')
+  );
+}
+
+export function reglaServicio(tenant: TenantConfig): string {
+  const pregunta = tenant.pregunta_inicial ? ` (${tenant.pregunta_inicial})` : '';
+  const porDefecto = tenant.servicios.find((s) => s.id === tenant.servicio_por_defecto && s.activo);
+  return (
+    `Si el cliente no lo ha dicho, averigua qué necesita${pregunta} y propón el servicio adecuado.` +
+    (porDefecto ? ` Por defecto, "${porDefecto.nombre}".` : '')
   );
 }
 
@@ -174,5 +184,6 @@ export function buildSystemPrompt(
     info_extra: textoInfo(tenant),
     bienvenida: tenant.bienvenida || '(saluda con naturalidad)',
     tono: tenant.tono,
+    regla_servicio: reglaServicio(tenant),
   });
 }

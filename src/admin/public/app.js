@@ -112,6 +112,7 @@ function clearTimers() {
 
 async function loadOverview() {
   state.overview = await api('/api/overview');
+  document.body.classList.toggle('role-negocio', state.overview.user.role !== 'admin');
   const ids = state.overview.tenants.map((t) => t.id);
   if (!ids.includes(state.tenant)) state.tenant = ids.includes(remembered()) ? remembered() : ids[0] || null;
   $('#tenant').innerHTML = state.overview.tenants
@@ -160,6 +161,8 @@ const ROUTES = {
   negocio: business,
   whatsapp: whatsapp,
   actividad: activity,
+  cuenta: account,
+  estadisticas: stats,
 };
 
 async function route() {
@@ -344,6 +347,7 @@ async function agenda(alive) {
   setView(`
     <div class="page-head"><div><h1>Agenda</h1><p class="sub">Las citas que ha reservado el asistente y lo que ya tienes ocupado en Google Calendar.</p></div></div>
     <div id="cal-warning"></div>
+    <div id="sync-box" class="sync-box"></div>
     <div class="card cal-card"><div id="cal"></div>
       <div class="legend">
         <span><i style="background:var(--brand)"></i>Confirmada</span>
@@ -369,6 +373,9 @@ async function agenda(alive) {
     height: 'auto',
     expandRows: true,
     headerToolbar: { left: 'prev,next today', center: 'title', right: 'timeGridWeek,dayGridMonth,listWeek' },
+    // The arrow buttons already have a name (their title); their icon glyphs are decoration.
+    datesSet: () =>
+      document.querySelectorAll('#cal .fc-icon').forEach((i) => i.setAttribute('aria-hidden', 'true')),
     buttonText: { today: 'Hoy', week: 'Semana', month: 'Mes', list: 'Lista' },
     noEventsContent: 'No hay citas en estas fechas',
     events: async (info, ok, fail) => {
@@ -392,11 +399,56 @@ async function agenda(alive) {
   });
   state.calendar = cal;
   cal.render();
-  every(30000, () => state.calendar === cal && cal.refetchEvents());
+  loadSyncBox(alive);
+  every(30000, () => {
+    if (state.calendar !== cal) return;
+    cal.refetchEvents();
+    loadSyncBox(alive);
+  });
+}
+
+const SYNC_BADGE = {
+  sincronizada: ['ok', 'Al día en Calendar y Sheets'],
+  pendiente: ['warn', 'Pendiente de pasar a Google'],
+  error: ['bad', 'Error al pasar a Google'],
+};
+
+async function loadSyncBox(alive) {
+  const box = $('#sync-box');
+  if (!box) return;
+  const s = await api(`/api/tenants/${state.tenant}/sync`).catch(() => null);
+  if (!s || !alive() || !$('#sync-box')) return;
+  const summary = s.fallidos
+    ? `<span class="badge bad">${s.fallidos} cambio(s) sin pasar a Google</span>`
+    : s.pendientes
+      ? `<span class="badge warn">${s.pendientes} cambio(s) pendientes de pasar a Google</span>`
+      : `<span class="badge ok">Calendar y Sheets al día</span>`;
+  box.innerHTML = `${summary}<button type="button" class="btn btn-secondary" id="resync">${icon('refresh')}Resincronizar</button>`;
+  $('#resync').onclick = async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const r = await api(`/api/tenants/${state.tenant}/sync/reconcile`, { method: 'POST', body: '{}' });
+      const fixed = r.encolados + r.eventosBorrados;
+      toast(
+        r.errores.length
+          ? `No se pudo comprobar todo: ${r.errores.join(' · ')}`
+          : fixed
+            ? `Corrigiendo ${fixed} diferencia(s) con Google.`
+            : 'Todo coincide con Google.',
+        r.errores.length > 0,
+      );
+    } catch (err) {
+      toast(err.message, true);
+    }
+    loadSyncBox(alive);
+    state.calendar?.refetchEvents();
+  };
 }
 
 function appointmentStatus(a) {
   if (a.status === 'cancelada') return ['bad', 'Cancelada'];
+  if (a.status === 'completada') return ['ok', 'Vino a la cita'];
+  if (a.status === 'ausente') return ['bad', 'No se presentó'];
   if (a.pendingConfirmation) return ['warn', 'Esperando respuesta del cliente'];
   if (a.status === 'reprogramada') return ['info', 'Cambiada de hora'];
   return ['ok', 'Confirmada'];
@@ -411,7 +463,9 @@ function avisoText(aviso, done) {
 
 function openAppointment(a) {
   const [cls, text] = appointmentStatus(a);
-  const active = a.status !== 'cancelada';
+  const open = a.status === 'confirmada' || a.status === 'reprogramada';
+  const past = Date.parse(a.start) <= Date.now();
+  const active = open && !past;
   const localDate = (iso) =>
     fmt(iso, { year: 'numeric', month: '2-digit', day: '2-digit' }).split('/').reverse().join('-');
   const today = localDate(new Date().toISOString());
@@ -429,7 +483,8 @@ function openAppointment(a) {
       <dt>Teléfono</dt><dd><a href="https://wa.me/${esc(a.phone)}" target="_blank" rel="noopener">${esc(phone(a.phone))}</a></dd>
       ${a.notes ? `<dt>Notas</dt><dd>${esc(a.notes)}</dd>` : ''}
       <dt>Reservada</dt><dd>${esc(when(a.createdAt))}</dd>
-      <dt>Código</dt><dd class="mono">${esc(a.id)}</dd>
+      <dt>Código</dt><dd class="mono">${esc(a.code)}</dd>
+      <dt>Google</dt><dd><span class="badge ${SYNC_BADGE[a.sync]?.[0] ?? 'info'}">${SYNC_BADGE[a.sync]?.[1] ?? '—'}</span></dd>
     </dl>
     ${
       active
@@ -438,8 +493,30 @@ function openAppointment(a) {
              <button class="btn btn-danger btn-block" data-mode="cancel">${icon('x')}Cancelar cita</button>
            </div>
            <div id="appt-panel"></div>`
-        : ''
+        : open
+          ? `<div class="drawer-actions">
+               <button class="btn btn-block" data-attendance="completada">${icon('check')}Vino a la cita</button>
+               <button class="btn btn-secondary btn-block" data-attendance="ausente">${icon('x')}No se presentó</button>
+             </div>`
+          : ''
     }`);
+  document.querySelectorAll('[data-attendance]').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api(`/api/tenants/${state.tenant}/appointments/${a.id}/status`, {
+          method: 'POST',
+          body: JSON.stringify({ status: b.dataset.attendance }),
+        });
+        toast('Anotado.');
+        closeDrawer();
+        state.calendar?.refetchEvents();
+      } catch (err) {
+        toast(err.message, true);
+        b.disabled = false;
+      }
+    };
+  });
   if (!active) return;
 
   const panel = $('#appt-panel');
@@ -591,7 +668,7 @@ async function sheet(alive) {
       <select id="estado" aria-label="Estado"><option value="">Todos los estados</option>${estados.map((e) => `<option>${esc(e)}</option>`).join('')}</select>
       <span class="muted" id="count"></span>
     </div>
-    <div class="card table-wrap"><table class="table">
+    <div class="card table-wrap" tabindex="0" role="region" aria-label="Tabla de citas"><table class="table">
       <thead><tr>${shownCols.map((i) => `<th>${esc(header[i] === 'ID cita' ? 'Código' : header[i])}</th>`).join('')}</tr></thead>
       <tbody id="rows"></tbody>
     </table></div>`;
@@ -724,11 +801,39 @@ async function openChat(id, alive, refreshList, keepScroll = false) {
              <button class="btn btn-sm" data-reactivate>Volver a activar el asistente</button></div>`
           : '<span class="badge ok">Atiende el asistente</span>'
       }
+      <div class="row-actions admin-only">
+        <a class="btn btn-sm btn-secondary" href="/api/tenants/${esc(state.tenant)}/clients/${esc(c.phone)}/export" download>Exportar sus datos</a>
+        <button class="btn btn-sm btn-danger" data-erase>Borrar datos de este cliente</button>
+      </div>
     </div>
     ${c.handoff && c.handoffReason ? `<div class="notice warn" style="margin:12px 20px 0">${icon('user')}<div><b>Motivo:</b> ${esc(c.handoffReason)}. Contesta tú desde el móvil y, cuando termines, vuelve a activar el asistente.</div></div>` : ''}
     <div class="chat-body">${items}</div>`;
   const newBody = $('.chat-body', pane);
   if (!keepScroll || atBottom) newBody.scrollTop = newBody.scrollHeight;
+  const erase = pane.querySelector('[data-erase]');
+  if (erase)
+    erase.onclick = async () => {
+      const typed = prompt(
+        `Vas a borrar las conversaciones de ${phone(c.phone)} y anonimizar sus citas (también en Google Calendar y Sheets). No se puede deshacer.
+
+Descarga antes sus datos con «Exportar sus datos» si te los ha pedido.
+
+Para confirmar, escribe su teléfono:`,
+      );
+      if (!typed) return;
+      try {
+        const r = await api(`/api/tenants/${state.tenant}/clients/${c.phone}/erase`, {
+          method: 'POST',
+          body: JSON.stringify({ confirmacion: typed }),
+        });
+        toast(`Datos borrados: ${r.conversaciones} conversación(es) y ${r.citas} cita(s) anonimizadas.`);
+        state.chat = null;
+        await refreshList();
+        pane.innerHTML = '';
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
   const btn = pane.querySelector('[data-reactivate]');
   if (btn)
     btn.onclick = async () => {
@@ -887,6 +992,8 @@ const SECTIONS = [
   ['asistente', 'Qué sabe el asistente'],
   ['profesionales', 'Equipo'],
   ['google', 'Google'],
+  ['recordatorios', 'Recordatorios'],
+  ['privacidad', 'Privacidad y datos'],
 ];
 const TONOS = [
   'profesional y cercano; tutea salvo que el cliente trate de usted',
@@ -970,7 +1077,7 @@ const SECTION_RENDER = {
         <small>Una frase. Por ejemplo: «peluquería de barrio especializada en color y cortes de caballero».</small></label>
       <label class="field full"><span>Mensaje de bienvenida</span>${textarea('bienvenida', d.bienvenida, 'rows="3"')}
         <small>Por ley, el cliente debe saber que habla con un asistente virtual. Si el mensaje no lo dice, el asistente lo añadirá solo.</small></label>
-      <div class="field full"><span>Forma de hablar</span>${textarea('tono', d.tono, 'rows="2"')}
+      <div class="field full"><span id="tono-label">Forma de hablar</span>${textarea('tono', d.tono, 'rows="2" aria-labelledby="tono-label"')}
         <div class="chips">${TONOS.map((t, i) => `<button type="button" class="chip" data-action="tone" data-index="${i}">${esc(t.split(';')[0])}</button>`).join('')}</div></div>
       <div class="full">${toggle('activo', d.activo, 'Negocio activo (si lo desactivas, el asistente deja de atender su WhatsApp)')}</div>
     </div>`;
@@ -1110,6 +1217,46 @@ const SECTION_RENDER = {
         <textarea data-path="info_extra" data-type="lines" rows="6" placeholder="Una por línea. Por ejemplo: Aparcamiento gratuito en la puerta.">${esc(d.info_extra.join('\n'))}</textarea>
         <small>Preguntas frecuentes, qué incluye cada servicio, cómo llegar… Una idea por línea. Lo que no esté aquí, el asistente dirá que no lo sabe.</small></label>
       <label class="field full"><span>Política de cancelación</span>${textarea('politica_cancelacion', d.politica_cancelacion, 'rows="2" placeholder="Por ejemplo: avisa con 24 horas para cancelar sin coste."')}</label>
+      <label class="field"><span>Servicio que propone por defecto</span><select data-path="servicio_por_defecto">
+        <option value="">Ninguno</option>
+        ${d.servicios.map((s) => `<option value="${esc(s.id)}" ${s.id === d.servicio_por_defecto ? 'selected' : ''}>${esc(s.nombre)}</option>`).join('')}
+      </select><small>Si el cliente no sabe qué pedir, el asistente le propone este.</small></label>
+      <label class="field"><span>Qué pregunta para orientar al cliente</span>${input('pregunta_inicial', d.pregunta_inicial || '', 'maxlength="200" placeholder="Por ejemplo: tipo de corte o de tratamiento"')}
+        <small>Opcional. Lo que el asistente averigua antes de proponer un servicio.</small></label>
+    </div>`;
+  },
+
+  recordatorios(d) {
+    const r = d.recordatorios;
+    return `<div class="form-grid">
+      <div class="full">${toggle('recordatorios.activo', r.activo, 'Enviar un recordatorio por WhatsApp antes de cada cita')}</div>
+      <label class="field"><span>Cuántas horas antes</span><input type="number" min="1" max="168" data-path="recordatorios.horas_antes" data-type="number" value="${esc(r.horas_antes)}" /></label>
+      <label class="field full"><span>Mensaje</span>${textarea('recordatorios.plantilla', r.plantilla, 'rows="3" maxlength="600"')}
+        <small>Puedes usar {{nombre}}, {{servicio}}, {{fecha}}, {{hora}}, {{modalidad}}, {{direccion}}, {{codigo}} y {{negocio}}. Si el cliente contesta CONFIRMAR o CANCELAR, el asistente lo gestiona.</small></label>
+      <p class="sub full" style="margin:0">Los mensajes automáticos salen de uno en uno y espaciados, para no parecer envíos masivos: WhatsApp puede bloquear números que mandan muchos mensajes seguidos.</p>
+    </div>`;
+  },
+
+  privacidad(d) {
+    const months = (path, value) =>
+      `<input type="number" min="1" max="120" data-path="${path}" data-type="number" value="${esc(value)}" />`;
+    return `<div class="form-grid">
+      <label class="field full"><span>Enlace a tu política de privacidad</span>${input('politica_privacidad_url', d.politica_privacidad_url || '', 'type="url" placeholder="https://tu-web.es/privacidad"')}
+        <small>Obligatorio para atender a clientes reales. Hay una plantilla en docs/legal/ para adaptarla (revísala con un profesional).</small></label>
+      <label class="field full"><span>Aviso de privacidad del primer mensaje</span>${textarea('aviso_privacidad', d.aviso_privacidad, 'rows="3" maxlength="600"')}
+        <small>Se añade al primer mensaje que recibe cada cliente. {{negocio}} y {{url}} se sustituyen solos.</small></label>
+      <label class="field"><span>Borrar conversaciones a los (meses)</span>${months('conservacion.conversaciones_meses', d.conservacion.conversaciones_meses)}
+        <small>Contados desde la última cita o el último mensaje del cliente.</small></label>
+      <label class="field"><span>Anonimizar citas a los (meses)</span>${months('conservacion.citas_meses', d.conservacion.citas_meses)}
+        <small>También en Google Calendar y Sheets.</small></label>
+      <div class="full admin-only danger-zone">
+        <h3>Dar de baja el negocio</h3>
+        <p class="sub">Desconecta su WhatsApp, borra las conversaciones y los datos personales de sus clientes y sus usuarios del panel. Su Google Calendar y su hoja no se tocan. No se puede deshacer.</p>
+        <div class="row-actions" style="justify-content:flex-start">
+          <a class="btn btn-secondary" href="/api/tenants/${esc(d.id)}/export" download>${icon('external')}Descargar todos sus datos (JSON)</a>
+          <button type="button" class="btn btn-danger" data-offboard>${icon('trash')}Dar de baja el negocio</button>
+        </div>
+      </div>
     </div>`;
   },
 
@@ -1161,6 +1308,8 @@ const SECTION_HELP = {
   asistente: 'Información que puede usar para responder dudas.',
   profesionales: 'Opcional, para negocios con varias personas.',
   google: 'Dónde se guardan las citas.',
+  recordatorios: 'Un WhatsApp automático antes de cada cita.',
+  privacidad: 'Aviso a los clientes, cuánto se guardan sus datos y baja del negocio.',
 };
 
 function renderSection(name) {
@@ -1194,6 +1343,15 @@ async function business(alive) {
     </div>`);
   SECTIONS.forEach(([id]) => renderSection(id));
   renderSavebar();
+  api(`/api/tenants/${state.tenant}/prompt-size`)
+    .then((p) => {
+      if (alive() && p.aviso)
+        $('#save-errors')?.insertAdjacentHTML(
+          'beforebegin',
+          `<div class="notice warn">${icon('sparkle')}<div>${esc(p.aviso)}</div></div>`,
+        );
+    })
+    .catch(() => undefined);
 
   view.querySelectorAll('[data-jump]').forEach(
     (a) =>
@@ -1258,7 +1416,33 @@ async function business(alive) {
   root.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action]');
     if (btn) runAction(btn);
+    if (e.target.closest('[data-offboard]')) offboard();
   });
+}
+
+async function offboard() {
+  const t = current();
+  const typed = prompt(
+    `Vas a dar de baja «${t.nombre}». Se desconecta su WhatsApp y se borran sus conversaciones, los datos personales de sus clientes y sus usuarios. No se puede deshacer.
+
+Descarga antes todos sus datos. Para confirmar, escribe su identificador: ${t.id}`,
+  );
+  if (!typed) return;
+  try {
+    const r = await api(`/api/tenants/${t.id}/offboard`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmacion: typed }),
+    });
+    toast(
+      `Negocio dado de baja: ${r.conversaciones} conversación(es) borradas y ${r.citas} cita(s) anonimizadas.`,
+    );
+    state.dirty = false;
+    state.tenant = null;
+    location.hash = '#/inicio';
+    route();
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 function jumpTo(id) {
@@ -1570,3 +1754,147 @@ async function activity(alive) {
 }
 
 route();
+
+/* ---------------- Cuenta y usuarios ---------------- */
+
+async function account(alive) {
+  const me = state.overview.user;
+  const isAdmin = me.role === 'admin';
+  const users = isAdmin ? await api('/api/users') : [];
+  if (!alive()) return;
+  const tenantName = (id) => state.overview.tenants.find((t) => t.id === id)?.nombre || id;
+  setView(`
+    <div class="page-head"><div><h1>Cuenta y usuarios</h1>
+      <p class="sub">Has entrado como <b>${esc(me.username)}</b> (${isAdmin ? 'administrador' : `negocio: ${esc(tenantName(me.tenantId))}`}).</p></div></div>
+    <section class="card card-pad">
+      <h2>Cambiar mi contraseña</h2>
+      <p class="sub">Al cambiarla se cierran tus sesiones abiertas en otros dispositivos.</p>
+      <form id="pw-form" class="form-grid">
+        <label class="field"><span>Contraseña actual</span><input type="password" name="actual" autocomplete="current-password" required /></label>
+        <label class="field"><span>Contraseña nueva</span><input type="password" name="nueva" autocomplete="new-password" minlength="10" required />
+          <small>Al menos 10 caracteres.</small></label>
+        <div class="full"><button class="btn" type="submit">${icon('check')}Cambiar contraseña</button></div>
+      </form>
+    </section>
+    ${
+      isAdmin
+        ? `<section class="card card-pad" style="margin-top:16px">
+      <h2>Usuarios del panel</h2>
+      <p class="sub">Un usuario de negocio solo ve y gestiona su propio negocio.</p>
+      <table class="table"><thead><tr><th>Usuario</th><th>Rol</th><th>Negocio</th><th><span class="sr-only">Acciones</span></th></tr></thead>
+        <tbody>${users
+          .map(
+            (
+              u,
+            ) => `<tr><td>${esc(u.username)}</td><td>${u.role === 'admin' ? 'Administrador' : 'Negocio'}</td>
+              <td>${u.tenantId ? esc(tenantName(u.tenantId)) : '—'}</td>
+              <td class="row-actions"><button class="btn btn-secondary" data-reset="${u.id}" data-name="${esc(u.username)}">Nueva contraseña</button>
+              ${u.id === me.id ? '' : `<button class="btn btn-danger" data-delete="${u.id}" data-name="${esc(u.username)}">Borrar</button>`}</td></tr>`,
+          )
+          .join('')}</tbody></table>
+      <h3>Crear usuario</h3>
+      <form id="user-form" class="form-grid">
+        <label class="field"><span>Usuario</span><input name="username" autocomplete="off" required minlength="3" maxlength="64" /></label>
+        <label class="field"><span>Contraseña</span><input type="password" name="password" autocomplete="new-password" minlength="10" required /></label>
+        <label class="field"><span>Rol</span><select name="role"><option value="negocio">Negocio</option><option value="admin">Administrador</option></select></label>
+        <label class="field"><span>Negocio</span><select name="tenantId">${state.overview.tenants
+          .map((t) => `<option value="${esc(t.id)}">${esc(t.nombre)}</option>`)
+          .join('')}</select></label>
+        <div class="full"><button class="btn" type="submit">${icon('plus')}Crear usuario</button></div>
+      </form>
+    </section>`
+        : ''
+    }`);
+
+  $('#pw-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await api('/api/me/password', {
+        method: 'POST',
+        body: JSON.stringify({ actual: f.get('actual'), nueva: f.get('nueva') }),
+      });
+      e.target.reset();
+      toast('Contraseña cambiada.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  if (!isAdmin) return;
+  $('#user-form').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target));
+    if (f.role === 'admin') f.tenantId = null;
+    try {
+      await api('/api/users', { method: 'POST', body: JSON.stringify(f) });
+      toast(`Usuario ${f.username} creado.`);
+      account(alive);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  view.querySelectorAll('[data-reset]').forEach((b) => {
+    b.onclick = async () => {
+      const password = prompt(`Nueva contraseña para ${b.dataset.name} (mínimo 10 caracteres):`);
+      if (!password) return;
+      try {
+        await api(`/api/users/${b.dataset.reset}/password`, {
+          method: 'POST',
+          body: JSON.stringify({ password }),
+        });
+        toast('Contraseña cambiada. Sus sesiones abiertas se han cerrado.');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+  view.querySelectorAll('[data-delete]').forEach((b) => {
+    b.onclick = async () => {
+      if (!confirm(`¿Borrar el usuario ${b.dataset.name}? No podrá volver a entrar.`)) return;
+      try {
+        await api(`/api/users/${b.dataset.delete}`, { method: 'DELETE' });
+        toast('Usuario borrado.');
+        account(alive);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+}
+
+/* ---------------- Estadísticas ---------------- */
+
+async function stats(alive) {
+  const t = current();
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  const iso = (d) => new Intl.DateTimeFormat('sv-SE', { timeZone: t.zona_horaria }).format(d);
+  const hasta = params.get('hasta') || iso(new Date());
+  const desde = params.get('desde') || iso(new Date(Date.now() - 30 * 864e5));
+  const s = await api(`/api/tenants/${state.tenant}/stats?desde=${desde}&hasta=${hasta}`);
+  if (!alive()) return;
+  const card = (label, value, help = '') =>
+    `<div class="card card-pad stat"><span class="label">${label}</span><b>${value}</b>${help ? `<small class="muted">${help}</small>` : ''}</div>`;
+  const secs = s.respuestaMediaMs === null ? '—' : `${(s.respuestaMediaMs / 1000).toFixed(1)} s`;
+  setView(`
+    <div class="page-head"><div><h1>Estadísticas</h1><p class="sub">${esc(t.nombre)}. Solo recuentos: aquí no aparece ningún dato de clientes.</p></div></div>
+    <form class="card card-pad stats-range" id="range">
+      <label class="field"><span>Desde</span><input type="date" name="desde" value="${esc(desde)}" required /></label>
+      <label class="field"><span>Hasta</span><input type="date" name="hasta" value="${esc(hasta)}" required /></label>
+      <button class="btn" type="submit">Ver</button>
+    </form>
+    <div class="stats-grid">
+      ${card('Citas creadas por el asistente', s.citasCreadas)}
+      ${card('Canceladas', s.canceladas)}
+      ${card('Cambiadas de día u hora', s.reprogramadas)}
+      ${card('Derivadas a una persona', s.derivadas)}
+      ${card('No se presentaron', s.ausencias, 'Las que marcas en la agenda como «No se presentó».')}
+      ${card('Conversaciones abandonadas', s.conversacionesAbandonadas, 'Escribieron, no reservaron y llevan más de un día sin contestar.')}
+      ${card('Tiempo medio de respuesta', secs)}
+      ${card('Errores de herramientas', s.herramientas.tasaError === null ? '—' : `${s.herramientas.tasaError}%`, `${s.herramientas.error} de ${s.herramientas.ok + s.herramientas.error} consultas internas del asistente.`)}
+    </div>`);
+  $('#range').onsubmit = (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    location.hash = `#/estadisticas?desde=${f.get('desde')}&hasta=${f.get('hasta')}`;
+  };
+}

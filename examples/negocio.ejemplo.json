@@ -106,6 +106,8 @@
     "El presupuesto se da después de la reunión inicial.",
     "No damos precios cerrados por WhatsApp."
   ],
+  "servicio_por_defecto": "reunion-inicial",
+  "pregunta_inicial": "tipo de web o de negocio",
   "politica_cancelacion": "Puedes cancelar o cambiar la cita sin coste avisando por este mismo WhatsApp.",
   "pendientes": [
     "CAMBIAR el nombre del negocio («Mi Estudio Web»)",

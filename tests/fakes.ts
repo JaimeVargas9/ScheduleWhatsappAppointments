@@ -17,11 +17,10 @@ export class FakeCalendar implements CalendarClient {
     return out;
   }
 
-  async createEvent(calendarId: string, ev: EventInput) {
+  async createEvent(calendarId: string, ev: EventInput & { cancelled?: boolean }, eventId: string) {
     await new Promise((r) => setTimeout(r, 5));
-    const id = `ev${++this.seq}`;
-    this.events.set(id, { ...ev, calendarId });
-    return id;
+    this.events.set(eventId, { ...this.events.get(eventId), ...ev, calendarId });
+    return eventId;
   }
 
   async updateEvent(_calendarId: string, eventId: string, ev: Partial<EventInput> & { cancelled?: boolean }) {
@@ -33,7 +32,18 @@ export class FakeCalendar implements CalendarClient {
   async listEvents(calendarId: string): Promise<CalendarEvent[]> {
     return [...this.events.entries()]
       .filter(([, e]) => e.calendarId === calendarId)
-      .map(([id, e]) => ({ id, summary: e.summary, start: e.start, end: e.end, transparent: !!e.cancelled }));
+      .map(([id, e]) => ({
+        id,
+        summary: e.summary,
+        description: e.description,
+        start: e.start,
+        end: e.end,
+        transparent: !!e.cancelled,
+      }));
+  }
+
+  async deleteEvent(_calendarId: string, eventId: string) {
+    this.events.delete(eventId);
   }
 
   block(calendarId: string, start: string, end: string) {
@@ -52,15 +62,15 @@ export class FakeCalendar implements CalendarClient {
 export class FakeSheets implements SheetsClient {
   rows: string[][] = [];
 
-  async appendRow(_t: unknown, row: string[]) {
+  async upsertRow(_t: unknown, id: string, row: string[]) {
     if (this.rows.length === 0) this.rows.push(SHEET_HEADER);
-    this.rows.push(row);
+    const i = this.rows.findIndex((r) => r[0] === id);
+    if (i > 0) this.rows[i] = row;
+    else this.rows.push(row);
   }
 
-  async updateRow(t: unknown, id: string, row: string[]) {
-    const i = this.rows.findIndex((r) => r[0] === id);
-    if (i < 0) await this.appendRow(t, row);
-    else this.rows[i] = row;
+  async readIds() {
+    return this.rows.length ? this.rows.map((r) => r[0] ?? '') : null;
   }
 
   async readAll() {

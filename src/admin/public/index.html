@@ -5,11 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Agendo · Panel</title>
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <meta name="csp-nonce" content="__CSP_NONCE__" />
     <link
-      href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      href="/fonts/plus-jakarta-sans-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
     />
     <link rel="stylesheet" href="/app.css" />
     <script src="/vendor/fullcalendar.js" defer></script>
@@ -44,6 +46,9 @@
         <a href="#/conversaciones" data-route="conversaciones"
           ><svg><use href="#i-chat" /></svg>Conversaciones<b class="nav-badge" id="handoff-badge" hidden></b
         ></a>
+        <a href="#/estadisticas" data-route="estadisticas"
+          ><svg><use href="#i-activity" /></svg>Estadísticas</a
+        >
         <p class="nav-group">Configuración</p>
         <a href="#/negocio" data-route="negocio"
           ><svg><use href="#i-store" /></svg>Mi negocio</a
@@ -53,6 +58,9 @@
         >
         <a href="#/actividad" data-route="actividad"
           ><svg><use href="#i-activity" /></svg>Actividad</a
+        >
+        <a href="#/cuenta" data-route="cuenta"
+          ><svg><use href="#i-user" /></svg>Cuenta y usuarios</a
         >
       </nav>
 
@@ -126,6 +134,9 @@
           <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
         </symbol>
         <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24">
+          <path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4" />
+        </symbol>
         <symbol id="i-clock" viewBox="0 0 24 24">
           <circle cx="12" cy="12" r="9" />
           <path d="M12 7v5l3 2" />

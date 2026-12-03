@@ -1,52 +1,77 @@
 {
   "name": "whatsapp-citas-bot",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "tsx watch --clear-screen=false src/index.ts",
-    "start": "tsx src/index.ts",
-    "build": "tsc --noEmit",
+    "start": "node --enable-source-maps dist/src/index.js",
+    "build": "tsc --noEmit && tsc -p tsconfig.build.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "eslint . && prettier --check .",
+    "lint": "eslint . && prettier --check . && node scripts/check-contrast.mjs",
     "format": "prettier --write .",
     "db:generate": "drizzle-kit generate",
     "seed": "tsx scripts/seed.ts",
     "tenant:create": "tsx scripts/tenant-create.ts",
     "gdpr:delete": "tsx scripts/gdpr-delete.ts",
-    "probar:ia": "tsx scripts/probar-ia.ts"
+    "probar:ia": "tsx scripts/probar-ia.ts",
+    "db:migrate": "tsx scripts/db-migrate.ts",
+    "db:import-sqlite": "tsx scripts/migrate-sqlite-to-mysql.ts",
+    "sync:reconcile": "tsx scripts/sync-reconcile.ts",
+    "user:create": "tsx scripts/user-create.ts",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "playwright test",
+    "test:coverage": "vitest run --coverage",
+    "prepare": "simple-git-hooks"
   },
   "dependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
     "@googleapis/calendar": "^20.1.0",
     "@googleapis/sheets": "^18.1.1",
     "@hono/node-server": "^2.1.5",
     "@whiskeysockets/baileys": "7.0.0-rc14",
-    "better-sqlite3": "^13.0.3",
     "drizzle-orm": "^0.45.4",
     "fullcalendar": "^6.1.22",
     "hono": "^4.13.14",
     "luxon": "^3.7.2",
+    "mysql2": "^3.24.6",
     "pino": "^10.4.0",
-    "pino-pretty": "^13.2.0",
+    "pino-roll": "^4.0.0",
     "qrcode": "^1.5.4",
-    "tsx": "^4.23.15",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.11.0",
     "@eslint/js": "^10.0.1",
-    "@types/better-sqlite3": "^9.6.0",
+    "@playwright/test": "^1.56.1",
     "@types/luxon": "^3.7.6",
     "@types/node": "^24.0.0",
     "@types/qrcode": "^1.5.6",
+    "@vitest/coverage-v8": "^5.0.5",
     "drizzle-kit": "^0.31.11",
     "eslint": "^10.13.0",
+    "lint-staged": "^16.2.6",
+    "mysql-memory-server": "^1.18.0",
+    "pino-pretty": "^13.2.0",
     "prettier": "^3.9.10",
+    "simple-git-hooks": "^2.13.1",
+    "tsx": "^4.23.15",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1",
     "vitest": "^5.0.5"
+  },
+  "simple-git-hooks": {
+    "pre-commit": "npx lint-staged"
+  },
+  "lint-staged": {
+    "*.{ts,js,mjs}": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "*.{json,md,css,html,yml}": "prettier --write"
   }
 }

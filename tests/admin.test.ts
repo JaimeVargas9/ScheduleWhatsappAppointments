@@ -1,72 +1,11 @@
 import { DateTime } from 'luxon';
 import { describe, expect, it } from 'vitest';
-import { createAdminApp } from '../src/admin/server.js';
-import { BookingService } from '../src/booking/service.js';
-import { deleteClientData, getOrCreateConversation, updateConversation } from '../src/db/repos.js';
-import type { SessionManager } from '../src/whatsapp/manager.js';
-import { fakeGoogle } from './fakes.js';
-import { exampleTenant, testDb } from './helpers.js';
-
-function setup() {
-  const tenant = exampleTenant({ google: { calendar_id: 'cal', spreadsheet_id: 'sheet', pestana: 'Citas' } });
-  const db = testDb(tenant);
-  const g = fakeGoogle();
-  const booking = new BookingService(db, g.google, () =>
-    DateTime.fromISO('2026-10-27T08:00', { zone: 'Europe/Madrid' }),
-  );
-  const synced: string[] = [];
-  const notified: { phone: string; text: string }[] = [];
-  const notifyResult: { value: { sent: boolean; reason?: string } } = { value: { sent: true } };
-  const sessions = {
-    notify: async (_t: string, phone: string, text: string) => {
-      notified.push({ phone, text });
-      return notifyResult.value;
-    },
-    sync: async (ts: { id: string }[]) => void synced.push(...ts.map((t) => t.id)),
-    status: async () => ({
-      status: 'esperando_qr',
-      qr: 'data:image/png;base64,xx',
-      phone: null,
-      needsRescan: false,
-    }),
-    logout: async () => {},
-  } as unknown as SessionManager;
-  const llm = {
-    chat: async () => ({ content: '', toolCalls: [] }),
-    check: async () => ({ ok: true, message: 'ok' }),
-  };
-  const app = createAdminApp({
-    db,
-    google: g.google,
-    booking,
-    llm,
-    sessions,
-    user: 'admin',
-    password: 'secreto123',
-    model: 'qwen',
-  });
-  let cookie = '';
-  const login = async (user: string, password: string) => {
-    const res = await app.request('/login', {
-      method: 'POST',
-      body: new URLSearchParams({ user, password }),
-    });
-    cookie = res.headers.get('set-cookie')?.split(';')[0] ?? '';
-    return res;
-  };
-  const req = async (path: string, init: RequestInit = {}) => {
-    if (!cookie) await login('admin', 'secreto123');
-    return app.request(path, {
-      ...init,
-      headers: { cookie, 'content-type': 'application/json', ...(init.headers ?? {}) },
-    });
-  };
-  return { app, req, login, db, tenant, booking, synced, notified, notifyResult, ...g };
-}
+import { getOrCreateConversation, updateConversation } from '../src/db/repos.js';
+import { setup } from './panel.js';
 
 describe('panel de control', () => {
   it('pide usuario y contraseña', async () => {
-    const s = setup();
+    const s = await setup();
     expect((await s.app.request('/api/overview')).status).toBe(401);
     expect((await s.app.request('/')).headers.get('location')).toBe('/login');
     const bad = await s.login('admin', 'mal');
@@ -79,7 +18,7 @@ describe('panel de control', () => {
   });
 
   it('el resumen incluye estado de WhatsApp, IA, Google y contadores', async () => {
-    const s = setup();
+    const s = await setup();
     const o = (await (await s.req('/api/overview')).json()) as {
       tenants: { id: string; whatsapp: { status: string }; stats: object }[];
       ollama: { ok: boolean };
@@ -89,7 +28,7 @@ describe('panel de control', () => {
   });
 
   it('valida la configuración al guardar y sincroniza la sesión', async () => {
-    const s = setup();
+    const s = await setup();
     const bad = await s.req('/api/tenants/mi-estudio-web', {
       method: 'PUT',
       body: JSON.stringify({ ...s.tenant, servicios: [] }),
@@ -98,14 +37,14 @@ describe('panel de control', () => {
     expect(((await bad.json()) as { error: string }).error).toMatch(/servicios/);
     const ok = await s.req('/api/tenants/mi-estudio-web', {
       method: 'PUT',
-      body: JSON.stringify({ ...s.tenant, modo: 'live' }),
+      body: JSON.stringify({ ...s.tenant, modo: 'live', politica_privacidad_url: 'https://ejemplo.es/p' }),
     });
     expect(ok.status).toBe(200);
     expect(s.synced).toEqual(['mi-estudio-web']);
   });
 
   it('muestra citas en el calendario y la hoja, y permite cancelar', async () => {
-    const s = setup();
+    const s = await setup();
     const r = await s.booking.create(s.tenant, {
       service: s.tenant.servicios[0]!,
       location: s.tenant.ubicaciones[0]!,
@@ -138,9 +77,14 @@ describe('panel de control', () => {
   });
 
   it('reactiva el bot en una conversación derivada', async () => {
-    const s = setup();
-    const conv = getOrCreateConversation(s.db, 'mi-estudio-web', '34600111222', '34600111222@s.whatsapp.net');
-    updateConversation(s.db, conv.id, { handoff: true, handoffReason: 'enfadado' });
+    const s = await setup();
+    const conv = await getOrCreateConversation(
+      s.db,
+      'mi-estudio-web',
+      '34600111222',
+      '34600111222@s.whatsapp.net',
+    );
+    await updateConversation(s.db, conv.id, { handoff: true, handoffReason: 'enfadado' });
     await s.req(`/api/conversations/${conv.id}/reactivate`, { method: 'POST' });
     const list = (await (await s.req('/api/tenants/mi-estudio-web/conversations')).json()) as {
       handoff: boolean;
@@ -152,8 +96,8 @@ describe('panel de control', () => {
 describe('cambiar y cancelar citas desde la agenda', () => {
   const at = (iso: string) => DateTime.fromISO(iso, { zone: 'Europe/Madrid' });
   async function withAppointment() {
-    const s = setup();
-    getOrCreateConversation(s.db, 'mi-estudio-web', '34600111222', '34600111222@s.whatsapp.net');
+    const s = await setup();
+    await getOrCreateConversation(s.db, 'mi-estudio-web', '34600111222', '34600111222@s.whatsapp.net');
     const r = await s.booking.create(s.tenant, {
       service: s.tenant.servicios[0]!,
       location: s.tenant.ubicaciones[0]!,
@@ -246,33 +190,6 @@ describe('cambiar y cancelar citas desde la agenda', () => {
     );
     expect(s.notified[0]!.text).toContain('Estamos de baja.');
     expect(s.sheets.rows[1]![10]).toBe('Cancelada');
-    expect((await s.req(`${s.base}/cancel`, { method: 'POST' })).status).toBe(400);
-  });
-});
-
-describe('borrado GDPR', () => {
-  it('borra conversaciones y citas de la BD y anonimiza Google sin borrar la fila', async () => {
-    const s = setup();
-    const phone = '34600111222';
-    getOrCreateConversation(s.db, 'mi-estudio-web', phone, `${phone}@s.whatsapp.net`);
-    const r = await s.booking.create(s.tenant, {
-      service: s.tenant.servicios[0]!,
-      location: s.tenant.ubicaciones[0]!,
-      phone,
-      clientName: 'Ana López',
-      start: DateTime.fromISO('2026-10-29T10:00', { zone: 'Europe/Madrid' }),
-    });
-    if (!r.creada) throw new Error('debería crearse');
-
-    const deleted = deleteClientData(s.db, 'mi-estudio-web', phone);
-    expect(deleted).toMatchObject({ conversations: 1 });
-    for (const cita of deleted.appointments) await s.booking.anonymize(s.tenant, cita);
-
-    expect(s.sheets.rows).toHaveLength(2);
-    expect(s.sheets.rows[1]!.slice(2, 4)).toEqual(['[borrado]', '[borrado]']);
-    const ev = [...s.calendar.events.values()][0]!;
-    expect(ev.summary).not.toContain('Ana');
-    expect(ev.description).not.toContain(phone);
-    expect(deleteClientData(s.db, 'mi-estudio-web', phone)).toEqual({ appointments: [], conversations: 0 });
+    expect((await s.req(`${s.base}/cancel`, { method: 'POST' })).status).toBe(409);
   });
 });

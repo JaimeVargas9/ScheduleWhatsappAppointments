@@ -66,7 +66,7 @@ Mientras tanto, en el panel aparece la conversación (con las consultas que ha h
                                         │  3. Prompt con datos del negocio + fecha de hoy │
                                         │  4. Ollama (qwen3:8b) decide qué hacer ─────────┼──► herramientas
                                         │  5. El código calcula huecos y valida todo ◄────┼─── consultar / crear /
-                                        │  6. Google Calendar + Sheets + SQLite           │    cancelar / reprogramar
+                                        │  6. MySQL (+ cola hacia Calendar y Sheets)      │    cancelar / reprogramar
  Cliente ◄── Servidores de WhatsApp ◄───│  7. «Escribiendo…», pausa humana y respuesta    │
                                         └─────────────────────────────────────────────────┘
 ```
@@ -76,7 +76,7 @@ La IA **no toca la agenda directamente**. Pide cosas mediante herramientas (_too
 | Herramienta                                              | Qué hace el código                                                                                                                                                                                                                                                                                      |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `consultar_disponibilidad`                               | Calcula huecos con el horario, los festivos, la antelación mínima, los días vista, el margen entre citas, el `freebusy` de Google y las citas guardadas. Devuelve libre u ocupado y hasta 5 alternativas: primero las del mismo día más cercanas a la hora pedida y después las de los días siguientes. |
-| `crear_cita`                                             | Vuelve a comprobar el hueco **dentro de un bloqueo por negocio**, para que dos clientes no reserven el mismo hueco a la vez. Después crea el evento, la fila y el registro.                                                                                                                             |
+| `crear_cita`                                             | Vuelve a comprobar el hueco **dentro de una transacción MySQL con bloqueo por negocio**, para que dos clientes no reserven el mismo hueco a la vez. Guarda la cita y, en la misma transacción, encola su paso a Calendar y Sheets.                                                                      |
 | `ver_citas_cliente`, `cancelar_cita`, `reprogramar_cita` | Solo actúan sobre citas del teléfono que escribe. Al cancelar, la fila de la hoja cambia de estado; nunca se borra.                                                                                                                                                                                     |
 | `derivar_a_humano`                                       | Pausa el asistente en ese chat y avisa al responsable. Se reactiva desde el panel.                                                                                                                                                                                                                      |
 | `confirmar_cita`                                         | Cuando el negocio ha cambiado una cita desde la agenda y el cliente responde que le viene bien, la deja confirmada.                                                                                                                                                                                     |
@@ -102,104 +102,127 @@ Los modelos que caben en un PC normal se confunden más que los grandes. Por eso
 - **Orden y duplicados**: procesa los mensajes de cada cliente de uno en uno y descarta los repetidos.
 - Muestra «escribiendo…», espera unos segundos antes de contestar y se reconecta solo. Si la sesión caduca, avisa para volver a escanear el QR.
 
+- **Límites contra abusos**: recorta los mensajes enormes, limita los mensajes por número y minuto u hora sin llamar a la IA, atiende como mucho N conversaciones a la vez y, si una respuesta tarda demasiado, se disculpa y pasa el chat a una persona.
+
+## Arquitectura: MySQL es la verdad
+
+Todo lo que el bot sabe vive en **MySQL**: negocios, citas, conversaciones, mensajes, usuarios del panel, sesiones, registros y métricas. **Google Calendar y Google Sheets son copias para el negocio**: cada cambio de una cita se guarda en MySQL y, en la **misma transacción**, deja un trabajo en la tabla `sync_jobs` (patrón _outbox_). Un worker vacía esa cola con reintentos. Si Google falla, la cita queda guardada igual y el cliente no se entera; se refleja en Calendar y Sheets en cuanto Google vuelve.
+
+```mermaid
+flowchart LR
+  WA[WhatsApp] -->|mensajes| BOT[Bot · Node.js]
+  BOT -->|tool calling| OLL[Ollama local]
+  BOT -->|cita + trabajo en la misma transacción| DB[(MySQL<br/>fuente de verdad)]
+  PANEL[Panel web] --> DB
+  DB -->|sync_jobs| W[Worker de sincronización<br/>reintentos, backoff, 429]
+  W -->|crear / mover / cancelar / anonimizar| CAL[Google Calendar]
+  W -->|fila por ID de cita| SH[Google Sheets]
+  CAL -.->|freebusy: huecos ocupados a mano| BOT
+  REC[Reconciliación<br/>sync:reconcile · Resincronizar] --> DB
+  REC -.->|compara y corrige| CAL
+  REC -.-> SH
+  BK[backup.ps1 cifrado] --> DB
+```
+
+- **Sin dobles reservas**: cada reserva se hace en una transacción que bloquea la fila del negocio (`SELECT … FOR UPDATE`), comprueba solapes en MySQL y los huecos ocupados de Google Calendar, e inserta. Probado con 10 reservas simultáneas desde dos procesos: solo una se confirma.
+- **Calendar idempotente**: el ID del evento se deriva del UUID de la cita, así que repetir un alta no crea duplicados. Sheets busca la fila solo en la columna A (el código `C-XXXXXX`), nunca lee la hoja entera para eso, y mantiene las columnas A:L y la cabecera.
+- **Sincronización por estado**: el worker no repite operaciones, empuja el estado actual de la cita. Repetir un trabajo es inocuo.
+- Los trabajos que fallan 12 veces quedan como **fallidos**, se avisa por Telegram/ntfy y se reactivan con **Resincronizar** en la agenda.
+
 ## El panel
 
-En `http://localhost:3000`, protegido con usuario y contraseña. Solo se puede abrir desde el propio PC.
+En `http://localhost:3000`, con un usuario por persona. Solo se puede abrir desde el propio PC.
 
-| Sección              | Para qué sirve                                                                                                                                                                                                                                                                                                                                                                |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Resumen**          | Estado de WhatsApp, de la IA y de Google, citas de hoy y próximas, clientes que esperan a una persona y tareas para dejarlo todo listo.                                                                                                                                                                                                                                       |
-| **Agenda**           | Semana, mes o lista con las citas del asistente y lo que ya está ocupado en Google Calendar. Al pulsar una cita puedes **cambiarla de día u hora** (eligiendo entre las horas libres reales) o **cancelarla**. El asistente avisa al cliente por WhatsApp; si la has cambiado, le pregunta si le viene bien y, si no puede, le ofrece otros huecos y la mueve a la que elija. |
-| **Listado de citas** | La hoja de Google en forma de tabla, con buscador y filtro por estado.                                                                                                                                                                                                                                                                                                        |
-| **Conversaciones**   | Los chats con burbujas al estilo WhatsApp y lo que ha consultado el asistente en cada paso. Incluye el botón para reactivarlo tras atender tú al cliente.                                                                                                                                                                                                                     |
-| **Mi negocio**       | Formularios para los datos generales, los servicios, dónde atiendes, el horario, los días cerrados, las reglas de reserva, lo que sabe el asistente, el equipo y Google.                                                                                                                                                                                                      |
-| **WhatsApp**         | El QR para vincular el número y la elección entre modo pruebas y en vivo.                                                                                                                                                                                                                                                                                                     |
-| **Actividad**        | Lo último que ha pasado, contado en lenguaje normal.                                                                                                                                                                                                                                                                                                                          |
+| Sección               | Para qué sirve                                                                                                                                                                                                                                                   |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Resumen**           | Estado de WhatsApp, de la IA y de Google, citas de hoy y próximas, clientes que esperan a una persona y tareas pendientes.                                                                                                                                       |
+| **Agenda**            | Citas y huecos ocupados en Google. Cada cita muestra si ya está en Calendar y Sheets; arriba hay un contador de cambios pendientes o fallidos y el botón **Resincronizar**. Cambiar de hora, cancelar y, en citas pasadas, marcar **Vino** / **No se presentó**. |
+| **Listado de citas**  | La hoja de Google en forma de tabla, con buscador y filtro por estado.                                                                                                                                                                                           |
+| **Conversaciones**    | Los chats y lo que consultó el asistente. Reactivar el asistente tras atender tú. Solo administradores: **Exportar sus datos** (JSON) y **Borrar datos de este cliente**.                                                                                        |
+| **Estadísticas**      | Por rango de fechas: citas creadas, canceladas, cambiadas, derivadas, ausencias, conversaciones abandonadas, tiempo medio de respuesta y tasa de error de herramientas. Solo recuentos.                                                                          |
+| **Mi negocio**        | Datos, servicios, horario, reglas, lo que sabe el asistente, Google, **recordatorios** y **privacidad** (URL de la política, aviso, plazos de conservación y baja del negocio).                                                                                  |
+| **WhatsApp**          | El QR para vincular el número y el modo pruebas o en vivo.                                                                                                                                                                                                       |
+| **Actividad**         | Lo último que ha pasado, en lenguaje normal.                                                                                                                                                                                                                     |
+| **Cuenta y usuarios** | Cambiar tu contraseña. Los administradores crean usuarios de negocio, que solo ven su propio negocio.                                                                                                                                                            |
+
+Seguridad del panel: sesiones aleatorias guardadas con hash que caducan, bloqueo progresivo tras intentos fallidos, roles, cabeceras de seguridad (CSP, X-Frame-Options, HSTS con HTTPS…) y errores sin detalles internos. Todas las rutas están en [docs/API.md](docs/API.md).
+
+## Recordatorios
+
+En **Mi negocio → Recordatorios**: activar, cuántas horas antes y el texto (con `{{nombre}}`, `{{servicio}}`, `{{fecha}}`, `{{hora}}`, `{{modalidad}}`, `{{direccion}}`, `{{codigo}}` y `{{negocio}}`). Si la cita se cancela, el recordatorio se anula; si se mueve, se programa uno nuevo. Si el cliente contesta **CONFIRMAR** o **CANCELAR**, el asistente lo gestiona. Si WhatsApp no está conectado se reintenta 3 veces.
+
+> ⚠️ **Riesgo de bloqueo del número.** WhatsApp puede bloquear números que envían muchos mensajes que nadie ha pedido. Los mensajes que el bot envía por iniciativa propia (recordatorios y avisos desde el panel) salen **de uno en uno, espaciados unos segundos con variación aleatoria y con un máximo por hora**. Aun así, actívalos solo para clientes que han reservado y usa un número con historial.
 
 ## Legal y privacidad
 
-- **Ley de IA de la UE (art. 50)**: el primer mensaje de cada conversación dice siempre que atiende un asistente virtual. Si el modelo no lo hace, el código lo añade.
-- **RGPD**: todos los datos se quedan en tu PC y en tu cuenta de Google. Para borrar todo lo de un cliente:
-  ```bash
-  npm run gdpr:delete -- --tenant <negocio> --phone <telefono>
-  ```
-  Este comando borra conversaciones y citas de la base de datos y deja anónimos su nombre y teléfono en Calendar y Sheets.
-- Los secretos solo están en `.env` y `credentials/`, y los teléfonos aparecen enmascarados en los registros. Ninguno de esos archivos se sube al repositorio.
+> Esto describe lo que hace el programa. **No es asesoramiento legal ni garantiza el cumplimiento**; los documentos de [docs/legal/](docs/legal/) son borradores que debe revisar un profesional.
 
-> ⚠️ **Aviso importante.** WhatsApp no ofrece una forma oficial y gratuita de automatizar una cuenta; [Baileys] imita WhatsApp Web y WhatsApp podría bloquear el número. Para reducir el riesgo:
->
-> - usa un número dedicado al negocio y con historial;
-> - deja que el bot solo responda, sin escribir primero ni hacer envíos masivos;
-> - mantén Baileys actualizado.
+- **Ley de IA de la UE (art. 50)**: el primer mensaje de cada conversación dice que atiende un asistente virtual. Si el modelo no lo hace, el código lo añade.
+- **Información RGPD**: el primer mensaje a cada cliente lleva un aviso de privacidad configurable con el enlace a la política del negocio; se guarda la fecha en que se informó. En modo **en vivo** la URL es obligatoria.
+- **Conservación**: por negocio (por defecto, conversaciones 12 meses desde la última actividad y citas 24 meses); datos técnicos 30 días. Una purga diaria lo aplica y lo registra.
+- **Acceso, portabilidad y supresión**: exportación en JSON y borrado desde el panel (solo administradores, con confirmación y registro de auditoría) o con `npm run gdpr:delete`. El borrado quita los datos personales de MySQL y encola la anonimización en Calendar y Sheets, que se reintenta hasta completarse: nunca queda un dato personal en Google sin forma de reintentar.
+- **Baja de un negocio**: desconecta su WhatsApp y borra sus conversaciones, los datos personales de sus clientes y sus usuarios. Su Calendar y su hoja, que son suyos, no se tocan (descarga antes sus datos si los necesita).
+- Los secretos solo están en `.env` y `credentials/`; los logs no guardan mensajes ni teléfonos completos.
+
+> ⚠️ **Aviso importante.** WhatsApp no ofrece una forma oficial y gratuita de automatizar una cuenta; [Baileys] imita WhatsApp Web y WhatsApp podría bloquear el número. Usa un número dedicado al negocio y con historial, deja que el bot sobre todo responda y mantén Baileys actualizado.
 
 ## Tecnología
 
-| Parte      | Elección                                                                              |
-| ---------- | ------------------------------------------------------------------------------------- |
-| Lenguaje   | Node.js 22+ con TypeScript en modo `strict`, sin compilación previa (`tsx`)           |
-| WhatsApp   | [Baileys] 7 (multi-dispositivo, direcciones LID)                                      |
-| IA         | [Ollama] en local detrás de una interfaz `LLMProvider`; modelo por defecto `qwen3:8b` |
-| Agenda     | Google Calendar API y Google Sheets API con una cuenta de servicio gratuita           |
-| Datos      | SQLite con `better-sqlite3` y Drizzle ORM, con migraciones                            |
-| Panel      | Hono, HTML y CSS propios, JavaScript sin framework y FullCalendar                     |
-| Validación | Zod para `.env`, la configuración de cada negocio y los argumentos de la IA           |
-| Calidad    | Vitest, ESLint y Prettier                                                             |
+| Parte     | Elección                                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------ |
+| Lenguaje  | Node.js 22.13+ con TypeScript `strict`, compilado con `tsc` a `dist/`                            |
+| WhatsApp  | [Baileys] 7 (multi-dispositivo, direcciones LID). Versión fijada: no hay 7.x estable todavía     |
+| IA        | [Ollama] en local detrás de una interfaz `LLMProvider`; modelo por defecto `qwen3:8b`            |
+| Datos     | **MySQL 8** (mysql2 + Drizzle ORM), migraciones versionadas aplicadas al arrancar con `GET_LOCK` |
+| Agenda    | Google Calendar y Google Sheets (cuenta de servicio), como copias alimentadas por el outbox      |
+| Panel     | Hono, HTML, CSS y JavaScript sin framework, FullCalendar; fuente servida en local                |
+| Operación | Logs JSON con rotación (pino-roll), alertas Telegram/ntfy, `/health`, servicio con NSSM          |
+| Calidad   | Vitest (con MySQL real), Playwright, ESLint, Prettier, contraste WCAG, GitHub Actions            |
 
 ```text
 src/
   config/       carga y validación del .env
-  db/           esquema, migraciones y repositorios (SQLite + Drizzle)
+  db/           esquema MySQL, cliente, repositorios, métricas e importación desde SQLite
   tenants/      esquema de configuración de cada negocio
-  whatsapp/     sesiones Baileys, normalización de mensajes y flujo de entrada
-  ai/           proveedor Ollama, prompt, agente, validador y herramientas
+  whatsapp/     sesiones Baileys, flujo de entrada, límites y cola de envíos
+  ai/           proveedor Ollama, prompt, presupuesto de contexto, agente, validador y herramientas
   scheduling/   cálculo de huecos y formato de fechas en español
-  booking/      crear, cancelar y reprogramar con bloqueo por negocio
+  booking/      reservar, cancelar, reprogramar y asistencia, en transacción con bloqueo por negocio
+  sync/         proyección a Google, outbox, worker y reconciliación
   google/       clientes de Calendar y Sheets
-  admin/        servidor del panel y la web (public/)
-scripts/        seed, alta de negocios, borrado RGPD y prueba de la IA
-tests/          simulaciones de WhatsApp, Google y Ollama
-examples/       negocio de ejemplo listo para usar
+  reminders/    recordatorios de cita
+  legal/        exportación, borrado RGPD, baja de negocio y purga por conservación
+  ops/          alertas, salud y apagado ordenado
+  admin/        servidor del panel, usuarios y sesiones, estadísticas y la web (public/)
+scripts/        migraciones, importación, usuarios, reconciliación, RGPD, contraste y Windows (PowerShell)
+tests/          unitarios e integración con MySQL; e2e/ con Playwright
+docs/           API, seguridad de Windows, plan de migración y borradores legales
 ```
 
 ---
 
 # Lo que necesitas para que funcione
 
-Al descargar el repositorio tienes el programa completo, pero **ninguna de las piezas personales** que lo conectan con el mundo. Cada persona que lo use debe poner las suyas:
-
-| Pieza                                                | ¿Viene en el repositorio?        | Qué tienes que hacer                                                                                                                                                           |
-| ---------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Código, panel, tests y negocio de ejemplo            | ✅ Sí                            | Nada.                                                                                                                                                                          |
-| Dependencias (`node_modules/`)                       | ❌ No                            | `npm install` ([paso 4](#4-instalar-y-arrancar)).                                                                                                                              |
-| IA (Ollama y el modelo)                              | ❌ No                            | Instalar Ollama y descargar el modelo en tu equipo ([paso 1](#1-instalar-nodejs-ollama-y-el-modelo)).                                                                          |
-| Archivo `.env` con tu usuario y contraseña del panel | ❌ No                            | Copiar `.env.example` a `.env` y poner tu propia contraseña ([paso 4](#4-instalar-y-arrancar)).                                                                                |
-| Clave de Google (`credentials/google-key.json`)      | ❌ No                            | Crear **tu propio** proyecto de Google Cloud y **tu propia** cuenta de servicio, y descargar su clave ([paso 2](#2-crear-la-cuenta-de-servicio-de-google-gratis-sin-tarjeta)). |
-| Calendario y hoja de Google                          | ❌ No                            | Usar los tuyos y compartirlos con tu cuenta de servicio ([paso 3](#3-lo-que-hace-cada-negocio-en-google)).                                                                     |
-| Número de WhatsApp                                   | ❌ No                            | Vincular el WhatsApp de **tu** negocio escaneando el QR del panel ([paso 4](#4-instalar-y-arrancar)).                                                                          |
-| Datos de tu negocio                                  | ❌ No (solo un ejemplo ficticio) | Rellenar servicios, horario, dirección… en **Mi negocio** ([paso 6](#6-checklist-para-dar-de-alta-un-negocio-nuevo)).                                                          |
-| Base de datos y sesiones (`data/`, `sessions/`)      | ❌ No                            | Se crean solas la primera vez que arrancas.                                                                                                                                    |
+| Pieza                                           | ¿Viene en el repositorio? | Qué tienes que hacer                                                            |
+| ----------------------------------------------- | ------------------------- | ------------------------------------------------------------------------------- |
+| Código, panel, tests y negocio de ejemplo       | ✅ Sí                     | Nada.                                                                           |
+| Dependencias (`node_modules/`)                  | ❌ No                     | `npm ci` ([paso 4](#4-instalar-y-arrancar)).                                    |
+| IA (Ollama y el modelo)                         | ❌ No                     | [Paso 1](#1-instalar-nodejs-ollama-y-el-modelo).                                |
+| **MySQL 8**                                     | ❌ No                     | [Paso 2](#2-instalar-y-preparar-mysql).                                         |
+| Archivo `.env`                                  | ❌ No                     | Copiar `.env.example` a `.env` y rellenarlo ([paso 4](#4-instalar-y-arrancar)). |
+| Clave de Google (`credentials/google-key.json`) | ❌ No                     | [Paso 3](#3-google-cuenta-de-servicio-calendario-y-hoja).                       |
+| Número de WhatsApp                              | ❌ No                     | Vincularlo escaneando el QR del panel.                                          |
+| Datos de tu negocio                             | ❌ No (solo un ejemplo)   | Rellenarlos en **Mi negocio**.                                                  |
 
 ### Requisitos del equipo
 
-- **Sistema**: Windows 10 u 11. También funciona en macOS y Linux con los comandos equivalentes. No necesita Docker ni WSL.
-- **Node.js**: 22 o superior.
-- **Para la IA**: 16 GB de RAM y, a ser posible, una tarjeta gráfica NVIDIA con 8 GB de VRAM. Hay modelos más pequeños para equipos modestos ([tabla](#qué-modelo-elijo)).
-- **Espacio en disco**: unos 6 GB libres para el modelo.
-- **Encendido**: el equipo tiene que estar encendido y con internet mientras quieras que el asistente conteste.
-- **Cuentas**: una cuenta de Google (gratuita) y un móvil con WhatsApp para el negocio.
+- **Windows 10 u 11** (también macOS y Linux con los comandos equivalentes). Sin Docker ni WSL.
+- **Node.js 22.13 o superior** y **MySQL 8.0/8.4** (o MariaDB 10.6+ con `utf8mb4_unicode_ci`).
+- **IA**: 16 GB de RAM y, a ser posible, una GPU NVIDIA con 8 GB ([tabla de modelos](#qué-modelo-elijo)).
+- **Disco**: ~6 GB para el modelo y espacio para MySQL y copias.
+- Equipo encendido y con internet mientras quieras que el asistente conteste.
 
-### Lista rápida antes del primer arranque
-
-- [ ] `npm install` terminado sin errores.
-- [ ] Ollama abierto y el modelo descargado (`ollama list` lo muestra).
-- [ ] `.env` creado a partir de `.env.example`, con tu contraseña.
-- [ ] `credentials/google-key.json` con la clave de **tu** cuenta de servicio.
-- [ ] Tu calendario y tu hoja compartidos con el correo de esa cuenta de servicio.
-- [ ] `npm run seed` (crea el negocio de ejemplo) o un negocio nuevo creado desde el panel.
-
-Con eso, `npm run dev` arranca el asistente y el panel. La consola avisa de lo que falte (Ollama apagado, modelo sin descargar o Google sin configurar), con el comando para arreglarlo. Sin la clave de Google también funciona: las citas se guardan solo en local.
-
-> 🔒 **Nunca subas a GitHub ni compartas** tu `.env`, tu carpeta `credentials/`, `data/` ni `sessions/`. El `.gitignore` del proyecto ya los excluye. Si alguna vez se filtra tu clave de Google, bórrala en Google Cloud (**Cuentas de servicio → tu cuenta → Claves**) y crea otra: la antigua deja de funcionar al momento.
+> 🔒 **Nunca subas ni compartas** `.env`, `credentials/`, `sessions/`, `data/` ni las copias de seguridad. Si se filtra la clave de Google, bórrala en Google Cloud y crea otra.
 
 ---
 
@@ -207,169 +230,190 @@ Con eso, `npm run dev` arranca el asistente y el panel. La consola avisa de lo q
 
 ## 1. Instalar Node.js, Ollama y el modelo
 
-1. **Node.js 22 o superior** (recomendado: la versión LTS): <https://nodejs.org>. Compruébalo con:
-   ```bash
-   node -v
-   ```
-2. **Ollama**: <https://ollama.com/download> (o `winget install Ollama.Ollama`). Al instalarlo queda en marcha en segundo plano. Verás el icono de la llama junto al reloj.
-3. **Descarga el modelo**:
+1. **Node.js 22 LTS**: <https://nodejs.org> (compruébalo con `node -v`).
+2. **Ollama**: <https://ollama.com/download> (o `winget install Ollama.Ollama`).
+3. Descarga el modelo:
    ```bash
    ollama pull qwen3:8b
    ```
 
 ### ¿Qué modelo elijo?
 
-| Modelo                       | Descarga | Necesita                                    | Cuándo usarlo                                                                                                  |
-| ---------------------------- | -------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `qwen3:4b`                   | ~2,6 GB  | GPU de 4 GB o 8 GB de RAM                   | Equipos modestos. Comete más errores.                                                                          |
-| **`qwen3:8b`** (por defecto) | ~5,2 GB  | **GPU de 8 GB** (o 16 GB de RAM, más lento) | **Recomendado.** En las pruebas reales fue el único de su tamaño que reservó, reprogramó y canceló sin fallos. |
-| `qwen2.5:7b`                 | ~4,7 GB  | GPU de 6-8 GB                               | Funciona, pero a menudo no llama a las herramientas; el bot acaba pidiendo los datos otra vez.                 |
-| `llama3.1:8b`                | ~4,9 GB  | GPU de 8 GB                                 | Peor en español.                                                                                               |
-| `qwen3:14b`                  | ~9,3 GB  | GPU de 12 GB o más                          | Más fiable si tu equipo lo permite.                                                                            |
+| Modelo                       | Descarga | Necesita                                    | Cuándo usarlo                                                              |
+| ---------------------------- | -------- | ------------------------------------------- | -------------------------------------------------------------------------- |
+| `qwen3:4b`                   | ~2,6 GB  | GPU de 4 GB o 8 GB de RAM                   | Equipos modestos. Comete más errores.                                      |
+| **`qwen3:8b`** (por defecto) | ~5,2 GB  | **GPU de 8 GB** (o 16 GB de RAM, más lento) | **Recomendado.** El único de su tamaño que reservó, cambió y canceló bien. |
+| `qwen2.5:7b`                 | ~4,7 GB  | GPU de 6-8 GB                               | A menudo no llama a las herramientas.                                      |
+| `qwen3:14b`                  | ~9,3 GB  | GPU de 12 GB o más                          | Más fiable si tu equipo lo permite.                                        |
 
-- Con GPU NVIDIA el modelo responde en 1-3 segundos.
-- Solo con CPU puede tardar 10-30 segundos por mensaje.
-- El modelo se cambia en `.env` (`OLLAMA_MODEL`).
+Si un negocio tiene mucha información, sube `OLLAMA_NUM_CTX` (el panel avisa cuando hace falta).
 
-## 2. Crear la cuenta de servicio de Google (gratis, sin tarjeta)
+## 2. Instalar y preparar MySQL
 
-1. Entra en <https://console.cloud.google.com> y crea un proyecto nuevo.
-   - En **Ubicación** elige **Sin organización**.
-   - Las organizaciones nuevas bloquean por defecto la creación de claves.
-2. En **APIs y servicios → Biblioteca**, activa **Google Calendar API** y **Google Sheets API**.
-3. En **IAM y administración → Cuentas de servicio → Crear cuenta de servicio**, ponle un nombre y pulsa «Crear y cerrar». No necesita roles.
-4. Abre la cuenta de servicio y ve a **Claves → Agregar clave → Crear clave nueva → JSON**. Se descarga un archivo.
-5. Crea la carpeta `credentials` dentro del proyecto y guarda el archivo como `credentials/google-key.json`.
-   - Está en `.gitignore`.
-   - No lo compartas.
-6. Copia el **email** de la cuenta de servicio (algo como `bot-citas@tu-proyecto.iam.gserviceaccount.com`). También aparece en el panel, en **Mi negocio → Google**.
+1. Instala **MySQL Community Server 8.4 LTS** con el instalador MSI de <https://dev.mysql.com/downloads/mysql/> (o `winget install Oracle.MySQL`). Elige «Server only», configúralo como **servicio de Windows** que arranca con el sistema y apunta la contraseña de `root`.
+2. Haz que solo escuche en este equipo: en `C:\ProgramData\MySQL\MySQL Server 8.4\my.ini`, sección `[mysqld]`, pon `bind-address = 127.0.0.1` y `mysqlx-bind-address = 127.0.0.1`, y reinicia el servicio (`Restart-Service MySQL84` en una PowerShell de administrador).
+3. Edita `scripts/mysql-setup.sql`, cambia `CAMBIA_ESTA_CONTRASEÑA` por una contraseña larga y ejecútalo:
+   ```bash
+   mysql -u root -p < scripts/mysql-setup.sql
+   ```
+   Crea la base `agendo` (utf8mb4) y el usuario `agendo` con privilegios solo sobre ella. Después vuelve a poner el placeholder en el archivo para no dejar la contraseña escrita.
 
-Calendar API y Sheets API no tienen coste. Solo tienen límites de velocidad, que un negocio no llega a rozar.
+## 3. Google: cuenta de servicio, calendario y hoja
 
-## 3. Lo que hace cada negocio en Google
-
-**Calendario**
-
-1. En Google Calendar (web), crea un calendario para las citas o usa el tuyo.
-2. En su **Configuración**, entra en **Compartir con determinadas personas** y añade el email de la cuenta de servicio con el permiso **«Hacer cambios y ver todos los detalles del evento»**.
-3. En **Integrar el calendario**, copia el **ID del calendario**:
-   - para el calendario principal es tu propio correo;
-   - para los demás, es algo como `xxxx@group.calendar.google.com`.
-
-**Hoja**
-
-1. Crea una hoja de cálculo nueva y pulsa **Compartir**.
-2. Añade el email de la cuenta de servicio como **Editor**.
-3. No hace falta preparar nada más:
-   - el bot crea la pestaña (por defecto `Citas`) si no existe;
-   - escribe la cabecera si la pestaña está vacía.
-
-Pega el ID del calendario y el enlace de la hoja en el panel: **Mi negocio → Google**.
+1. En <https://console.cloud.google.com> crea un proyecto (**Ubicación: Sin organización**).
+2. Activa **Google Calendar API** y **Google Sheets API**.
+3. **IAM → Cuentas de servicio → Crear**, sin roles. En **Claves → Agregar clave → JSON**, descarga la clave y guárdala como `credentials/google-key.json`.
+4. Comparte el **calendario** del negocio con el email de la cuenta de servicio («Hacer cambios y ver todos los detalles») y la **hoja** como **Editor**.
+5. Pega el ID del calendario y el enlace de la hoja en **Mi negocio → Google**. La pestaña (`Citas`) y la cabecera se crean solas.
 
 ## 4. Instalar y arrancar
 
 ```bash
-npm install
+npm ci
 ```
 
 ```bash
 copy .env.example .env
 ```
 
-- Edita `.env`:
-  - pon un `ADMIN_PASSWORD` propio;
-  - en `ALLOWED_TEST_NUMBERS`, pon tu número en formato internacional sin `+` (por ejemplo, `34600111222`).
-- Crea el negocio de ejemplo «Mi Estudio Web», en modo pruebas:
-  ```bash
-  npm run seed
-  ```
-- Arranca el bot:
-  ```bash
-  npm run dev
-  ```
+Rellena en `.env` al menos: `DB_PASSWORD` (la de `mysql-setup.sql`), `ADMIN_USER` y `ADMIN_PASSWORD` (solo sirven para crear el primer administrador), `ALLOWED_TEST_NUMBERS` y un canal de alertas (`ALERT_NTFY_URL` o `ALERT_TELEGRAM_*`). Todas las variables están explicadas en `.env.example`.
 
-Después:
+```bash
+npm run db:migrate
+```
 
-1. Abre <http://localhost:3000> y entra con `ADMIN_USER` / `ADMIN_PASSWORD`.
-2. Ve a **WhatsApp**. Verás un QR.
-3. En el móvil: **WhatsApp → Ajustes → Dispositivos vinculados → Vincular un dispositivo**. Escanea el QR.
-4. El estado pasará a **«Conectado»**.
+```bash
+npm run seed
+```
 
-Al arrancar, la consola indica si Ollama no responde o falta el modelo, con el comando exacto para arreglarlo.
+```bash
+npm run dev
+```
 
-## 5. Probar con un solo móvil («Mensajes para ti»)
+Abre <http://localhost:3000>, entra con el administrador, ve a **WhatsApp** y escanea el QR desde **WhatsApp → Dispositivos vinculados** en el móvil del negocio. Para crear más usuarios: **Cuenta y usuarios** o `npm run user:create -- --username ana --role negocio --tenant mi-negocio`.
 
-1. Pon **tu propio número** (el que acabas de vincular) en los números de prueba: en **WhatsApp** dentro del panel, o en `ALLOWED_TEST_NUMBERS` del `.env`.
-2. En WhatsApp, abre el chat contigo mismo («Tú» / «Mensajes para ti») y escribe, por ejemplo: «Hola, quiero una web para mi panadería».
-3. El bot te responde en ese mismo chat, sin entrar en bucle. Mientras el negocio esté en modo pruebas, ignora a cualquier otro número.
-4. Mira en el panel la conversación, la cita en la **Agenda** y la fila en el **Listado de citas**.
+## 5. Si vienes de la versión con SQLite
 
-Para probar la IA **sin WhatsApp ni Google** (con un calendario simulado):
+La versión anterior guardaba todo en `data/bot.db`. El importador lo lee **en solo lectura** (no lo modifica), copia todo a MySQL en una transacción por lotes, se puede repetir sin duplicar y compara recuentos y filas de muestra:
+
+1. Para el bot y haz una copia de `data/` (con `bot.db-wal` y `bot.db-shm` si existen).
+2. Simulación (no escribe nada, solo lee y valida):
+   ```bash
+   npm run db:import-sqlite -- --dry-run
+   ```
+3. Importación real (sobre una base MySQL recién creada):
+   ```bash
+   npm run db:import-sqlite
+   ```
+4. Arranca y pulsa **Resincronizar** en la agenda de cada negocio, o:
+   ```bash
+   npm run sync:reconcile -- --dry-run
+   ```
+   y después sin `--dry-run`. Las citas antiguas conservan su código (`C-XXXXXX`) y su evento de Calendar.
+
+Los negocios importados mantienen el comportamiento anterior del prompt (`pregunta_inicial` y `servicio_por_defecto` se rellenan con lo que antes iba fijo).
+
+## 6. Probar con un solo móvil («Mensajes para ti»)
+
+Pon tu propio número en los números de prueba, escribe en el chat contigo mismo y mira la conversación, la cita en la **Agenda** y la fila en el **Listado de citas**. Para probar la IA sin WhatsApp ni Google (usa un negocio temporal `probar-ia` que se borra al terminar):
 
 ```bash
 npm run probar:ia -- "Hola" "Quiero una reunión el jueves a las 10 por videollamada" "A nombre de Ana López" "Sí"
 ```
 
-Cuando todo vaya bien, cambia a **En vivo** en la sección **WhatsApp** del panel.
-
-## 6. Checklist para dar de alta un negocio nuevo
-
-- [ ] En el panel: **Mi negocio → + Nuevo negocio**, con el nombre y a qué se dedica.
-  - Alternativa por línea de comandos:
-    ```bash
-    npm run tenant:create -- --file negocio.json
-    ```
-    Usa `examples/negocio.ejemplo.json` como plantilla.
-- [ ] En **Mi negocio**, rellena:
-  - los servicios;
-  - dónde atiendes (si es en persona, con la dirección);
-  - el horario;
-  - los días cerrados;
-  - las reglas de reserva;
-  - lo que el asistente puede contar.
-- [ ] El negocio comparte su **calendario** y su **hoja** con el correo del asistente, que aparece en **Mi negocio → Google**.
-- [ ] Pega el ID del calendario y el enlace de la hoja en **Mi negocio → Google**.
-- [ ] Pon **tu WhatsApp para avisos** en **Mi negocio → Datos generales**.
-- [ ] En **WhatsApp**, escanea el QR con el móvil **del negocio**.
-- [ ] Prueba en **Modo pruebas** con un número permitido y, cuando todo vaya bien, pásalo a **En vivo**.
-- [ ] Marca como hechas las tareas de «Para dejarlo todo listo» en el Resumen.
-
 ## 7. Ponerlo en producción
 
-- **Número**: usa uno **dedicado al negocio**. En vivo, el asistente contesta a todos los chats de ese número.
-- **Equipo**: debe estar **siempre encendido**, con `npm start` arrancando con Windows. El móvil del negocio tiene que conectarse a internet al menos cada ~14 días para que WhatsApp no desvincule la sesión.
-- **Datos reales**: revisa los servicios, el horario, los festivos y la dirección.
-- **Privacidad**: añade un enlace a tu política de privacidad en el mensaje de bienvenida.
-- **Copias de seguridad**: guarda de vez en cuando `data/`, `sessions/` y `credentials/`, en un sitio privado.
+1. **Compilar**:
+   ```bash
+   npm run build
+   ```
+2. **Servicio de Windows** con [NSSM](https://nssm.cc/download) (copia `win64\nssm.exe` a `C:\Tools\nssm\`). Crea antes la cuenta de Windows dedicada ([docs/SEGURIDAD-WINDOWS.md](docs/SEGURIDAD-WINDOWS.md)) y, en una PowerShell de administrador:
+   ```powershell
+   .\scripts\windows\install-service.ps1 -ServiceAccount ".\agendo" -MysqlService MySQL84
+   ```
+   Arranca con Windows, depende de MySQL, se reinicia si se cae, se para de forma ordenada y guarda sus logs en `logs\`. Para quitarlo: `.\scripts\windows\uninstall-service.ps1`.
+3. **Copias de seguridad** diarias, cifradas y fuera de este disco. Genera una clave y guárdala **fuera** de la carpeta del bot (y una copia en tu gestor de contraseñas):
+   ```powershell
+   New-Item -ItemType Directory C:\ClavesAgendo; node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))" > C:\ClavesAgendo\backup.key
+   ```
+   Prueba una copia y prográmala a las 3:00:
+   ```powershell
+   .\scripts\windows\backup.ps1 -Destination E:\CopiasAgendo -KeyFile C:\ClavesAgendo\backup.key
+   ```
+   ```powershell
+   schtasks /Create /TN "Agendo backup" /SC DAILY /ST 03:00 /RU SYSTEM /RL HIGHEST /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Agendo\scripts\windows\backup.ps1 -Destination E:\CopiasAgendo -KeyFile C:\ClavesAgendo\backup.key"
+   ```
+   Guarda 14 diarias, 8 semanales y 12 mensuales; si falla, avisa por ntfy/Telegram y lo muestra `/health/detalle`. Una vez al mes, **prueba una restauración** en una base temporal (no toca nada):
+   ```powershell
+   .\scripts\windows\restore.ps1 -Archive E:\CopiasAgendo\<copia>.agbk -KeyFile C:\ClavesAgendo\backup.key -Test
+   ```
+   Restauración real (para el servicio, carga la copia y guarda lo actual en `restore-anterior-<fecha>\`): cambia `-Test` por `-Force`. Para descifrar una copia a mano: `node scripts/backup-crypt.mjs decrypt <copia> salida.tar.gz --key-file <clave>`.
+4. **Alertas**: con `ALERT_NTFY_URL` (instala la app ntfy y suscríbete a un tema con nombre difícil de adivinar) o con un bot de Telegram (`@BotFather` → token; escribe a tu bot y saca tu `chat_id` en `https://api.telegram.org/bot<token>/getUpdates`). Avisa si WhatsApp se desvincula o no reconecta, si Ollama o MySQL caen, si hay cambios que no llegan a Google, si falla o se retrasa la copia y si el disco se llena. Repite como mucho una vez cada 30 minutos por problema.
+5. **Seguridad del equipo**: cifrado de disco, cuenta dedicada y permisos NTFS ([docs/SEGURIDAD-WINDOWS.md](docs/SEGURIDAD-WINDOWS.md)).
+6. **Salud**: `GET /health` responde `{"status":"ok"}` o `"degraded"` (vale para un monitor externo); `/health/detalle` (con sesión) da el estado de MySQL, WhatsApp, Ollama, la cola, el disco y la última copia.
+7. **Antes de pasar un negocio a «en vivo»**: [docs/legal/checklist-rgpd-negocio.md](docs/legal/checklist-rgpd-negocio.md).
 
 ## 8. Solución de problemas
 
-| Problema                                          | Solución                                                                                                                                             |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **«Hay que volver a vincularlo»**                 | La sesión se cerró desde el móvil o caducó. El panel muestra un QR nuevo: escanéalo otra vez.                                                        |
-| **El QR no aparece**                              | Comprueba que el negocio está **activo** en Mi negocio y que hay conexión a internet. Cada QR se renueva solo cada pocos segundos.                   |
-| **«Asistente IA: parado»**                        | Ollama está apagado. Ábrelo desde el menú Inicio o ejecuta `ollama serve`.                                                                           |
-| **Falta el modelo**                               | `ollama pull qwen3:8b` (o el que tengas en `OLLAMA_MODEL`).                                                                                          |
-| **Respuestas lentas**                             | Comprueba con `ollama ps` que usa la GPU (`100% GPU`) o usa un modelo más pequeño. El primer mensaje tras arrancar tarda más porque carga el modelo. |
-| **«Google Calendar no deja leer…»**               | El calendario no está compartido con la cuenta de servicio, o el ID está mal.                                                                        |
-| **La hoja no se actualiza**                       | Comparte la hoja como **Editor** con la cuenta de servicio. Los errores aparecen en **Actividad**.                                                   |
-| **El bot no contesta a un número**                | En modo pruebas solo responde a los números permitidos. En una conversación pasada a una persona, reactívalo en **Conversaciones**.                  |
-| **«Key creation is not allowed» en Google Cloud** | El proyecto está dentro de una organización. Crea otro con **Sin organización**.                                                                     |
-| **Puerto 3000 ocupado**                           | Cambia `PORT` en `.env`.                                                                                                                             |
+| Problema                                     | Solución                                                                                                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **«Configuración .env inválida: DB\_…»**     | Faltan `DB_USER`, `DB_PASSWORD` o `DB_NAME` (o `DATABASE_URL`). Mira `.env.example`.                                                              |
+| **`ECONNREFUSED 127.0.0.1:3306`**            | MySQL está parado: `Get-Service MySQL84`, `Start-Service MySQL84`.                                                                                |
+| **`Access denied for user 'agendo'`**        | La contraseña de `.env` no coincide con la de `mysql-setup.sql`: `ALTER USER 'agendo'@'localhost' IDENTIFIED BY '...'` como `root`.               |
+| **«No hay usuarios del panel»**              | Pon `ADMIN_USER` y `ADMIN_PASSWORD` en `.env` y arranca: se crea el primer administrador.                                                         |
+| **No puedo entrar (demasiados intentos)**    | Espera unos minutos (bloqueo progresivo) o cambia la contraseña con `npm run user:create -- --username <tú> --reset-password`.                    |
+| **Contador «cambios sin pasar a Google»**    | Mira el error en **Actividad** (calendario no compartido, clave de Google…), corrígelo y pulsa **Resincronizar**.                                 |
+| **«Hay que volver a vincularlo»**            | La sesión de WhatsApp se cerró: escanea el QR nuevo.                                                                                              |
+| **«Asistente IA: parado» / falta el modelo** | `ollama serve` / `ollama pull qwen3:8b`.                                                                                                          |
+| **Respuestas lentas o «tardando demasiado»** | `ollama ps` debe mostrar `100% GPU`; usa un modelo más pequeño, baja `OLLAMA_CONCURRENCY` o sube `MESSAGE_DEADLINE_SECONDS`.                      |
+| **El servicio no arranca**                   | Mira `logs\servicio-errores.log` y `logs\agendo.*.log`. Comprueba que se hizo `npm run build` y que la cuenta del servicio puede leer la carpeta. |
+| **La copia falla**                           | `logs\backup-status.json` y `backup.log` en el destino. Suele ser `mysqldump` fuera del PATH (usa `-MysqlBin`) o la clave sin acceso.             |
+| **Puerto 3000 ocupado**                      | Cambia `PORT` en `.env`.                                                                                                                          |
+
+## Tests
+
+```bash
+npm test
+```
+
+Los tests de integración usan **MySQL de verdad**: si no defines `TEST_DB_HOST`, se descarga una vez el binario oficial de MySQL 8.4 (`mysql-memory-server`, ~250 MB en la carpeta temporal) y se arranca solo durante los tests. Para usar tu propio servidor, crea un usuario de pruebas y define `TEST_DB_HOST`, `TEST_DB_PORT`, `TEST_DB_USER` y `TEST_DB_PASSWORD`: cada worker crea y vacía su base `test_N` (nunca toca `agendo`).
+
+```bash
+npm run test:coverage
+```
+
+```bash
+npm run test:e2e
+```
+
+Los e2e (Playwright) levantan un panel de prueba con MySQL real y Google simulado y usan Microsoft Edge (en CI, Chromium). Incluyen una auditoría con axe (WCAG 2.2 A/AA) de las páginas principales, la comprobación de objetivos táctiles de 24 px y la ausencia de bloqueos de la CSP. `.github/workflows/ci.yml` ejecuta build, lint, tests con cobertura, `npm audit` y e2e con un servicio MySQL. Hay un _pre-commit_ ligero (lint-staged) que se instala con `npm ci`.
 
 ## Comandos
 
-| Comando                                                   | Para qué                                                                                                          |
-| --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `npm run dev`                                             | Arranca el bot y el panel con recarga automática.                                                                 |
-| `npm start`                                               | Arranca sin recarga automática (producción).                                                                      |
-| `npm run seed`                                            | Crea el negocio de ejemplo.                                                                                       |
-| `npm run tenant:create -- --file negocio.json`            | Da de alta o actualiza un negocio desde un JSON.                                                                  |
-| `npm run gdpr:delete -- --tenant <id> --phone <telefono>` | Borra los datos de un cliente (RGPD).                                                                             |
-| `npm run probar:ia -- "mensaje 1" "mensaje 2"`            | Conversa con la IA usando un calendario simulado.                                                                 |
-| `npm test`                                                | Tests: cálculo de huecos, cambio de hora, modo pruebas, bucles, duplicados, reservas simultáneas, flujo completo… |
-| `npm run lint`                                            | ESLint y Prettier.                                                                                                |
-| `npm run build`                                           | Comprobación de tipos de TypeScript.                                                                              |
+| Comando                                                                   | Para qué                                                                   |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `npm run dev`                                                             | Bot y panel con recarga automática.                                        |
+| `npm run build` / `npm start`                                             | Comprobar tipos y compilar a `dist/` / arrancar lo compilado (producción). |
+| `npm run db:migrate`                                                      | Aplicar migraciones (el bot también lo hace al arrancar).                  |
+| `npm run db:import-sqlite -- [--dry-run] [--sqlite ruta]`                 | Importar el SQLite de la versión anterior.                                 |
+| `npm run sync:reconcile -- [--tenant id] [--dry-run]`                     | Comparar MySQL con Calendar y Sheets y corregirlos.                        |
+| `npm run user:create -- --username x --role admin\|negocio [--tenant id]` | Crear un usuario del panel (`--reset-password` para cambiar la clave).     |
+| `npm run seed`                                                            | Crear el negocio de ejemplo.                                               |
+| `npm run tenant:create -- --file negocio.json`                            | Alta o actualización de un negocio desde un JSON.                          |
+| `npm run gdpr:delete -- --tenant id --phone tel [--export f.json]`        | Exportar y borrar los datos de un cliente.                                 |
+| `npm run probar:ia -- "mensaje 1" "mensaje 2"`                            | Conversar con la IA con Google simulado.                                   |
+| `npm test` / `npm run test:coverage` / `npm run test:e2e`                 | Tests.                                                                     |
+| `npm run lint`                                                            | ESLint, Prettier y contraste WCAG de los colores del panel.                |
+
+## Plan de reversión
+
+Si algo falla tras pasar a MySQL, se puede volver a la versión con SQLite sin perder lo que había **hasta la migración**:
+
+1. Para el servicio: `Stop-Service Agendo` (o `.\scripts\windows\uninstall-service.ps1`).
+2. Vuelve al código anterior: `git checkout main` (la versión SQLite sigue en `main`; esta rama no se ha fusionado).
+3. Restaura `data/bot.db` desde la copia del paso 5.1 si hiciera falta (el importador nunca lo modifica).
+4. `npm ci` y `npm start`. La versión antigua lee `DATABASE_FILE=./data/bot.db` y `ADMIN_USER`/`ADMIN_PASSWORD` del `.env`: vuelve a añadir `DATABASE_FILE` si lo quitaste.
+5. Las citas y mensajes creados **después** de la migración están solo en MySQL: expórtalos antes (`mysqldump agendo` o la copia de `backup.ps1`) para pasarlos a mano; la hoja de Google tiene todas las citas.
 
 [Ollama]: https://ollama.com
 [Baileys]: https://github.com/WhiskeySockets/Baileys

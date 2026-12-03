@@ -4,3 +4,8 @@ data
 drizzle
 package-lock.json
 PLAN.md
+dist
+coverage
+logs
+test-results
+playwright-report

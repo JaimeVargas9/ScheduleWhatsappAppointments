@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest';
 import { runAgent } from '../src/ai/agent.js';
 import type { ChatMessage, LLMProvider, LLMReply } from '../src/ai/llm.js';
 import { buildSystemPrompt } from '../src/ai/prompt.js';
+import { privacyNotice, withLegacyPromptDefaults } from '../src/tenants/schema.js';
 import { BookingService } from '../src/booking/service.js';
+import { SyncWorker } from '../src/sync/worker.js';
 import { appointmentsInRange, getOrCreateConversation } from '../src/db/repos.js';
 import { SHEET_HEADER } from '../src/google/sheets.js';
 import { fakeGoogle } from './fakes.js';
@@ -38,15 +40,21 @@ const say =
 const lastTool = (messages: ChatMessage[]) =>
   JSON.parse(messages.filter((m) => m.role === 'tool').at(-1)!.content);
 
-function setup(now = '2026-10-27T08:00') {
+async function setup(now = '2026-10-27T08:00') {
   const tenant = exampleTenant({
     google: { calendar_id: 'cal@test', spreadsheet_id: 'sheet1', pestana: 'Citas' },
   });
-  const db = testDb(tenant);
+  const db = await testDb(tenant);
   const g = fakeGoogle();
   const clock = { now: at(now) };
-  const booking = new BookingService(db, g.google, () => clock.now);
-  const conv = getOrCreateConversation(db, tenant.id, PHONE, `${PHONE}@s.whatsapp.net`);
+  const worker = new SyncWorker(db, g.google);
+  const booking = new BookingService(
+    db,
+    g.google,
+    () => clock.now,
+    () => worker.runOnce(),
+  );
+  const conv = await getOrCreateConversation(db, tenant.id, PHONE, `${PHONE}@s.whatsapp.net`);
   const handoffs: string[] = [];
   const send = (llm: LLMProvider, text: string) =>
     runAgent(
@@ -57,7 +65,7 @@ function setup(now = '2026-10-27T08:00') {
 }
 
 describe('system prompt', () => {
-  it('incluye la fecha actual en formato largo y los datos del negocio', () => {
+  it('incluye la fecha actual en formato largo y los datos del negocio', async () => {
     const tenant = exampleTenant();
     const p = buildSystemPrompt(tenant, {
       now: at('2026-10-27T12:35'),
@@ -76,8 +84,32 @@ describe('system prompt', () => {
     expect(p).not.toMatch(/\{\{\w+\}\}/);
   });
 
+  it('solo menciona la pregunta inicial y el servicio por defecto si el negocio los tiene (COD-01)', async () => {
+    const input = { now: at('2026-10-27T12:35'), clientName: null, phone: PHONE, citas: [] };
+    const withDefaults = buildSystemPrompt(exampleTenant(), input);
+    expect(withDefaults).toContain(
+      'averigua qué necesita (tipo de web o de negocio) y propón el servicio adecuado. Por defecto, "Reunión inicial gratuita".',
+    );
+    const plain = buildSystemPrompt(
+      exampleTenant({ pregunta_inicial: undefined, servicio_por_defecto: undefined }),
+      input,
+    );
+    expect(plain).toContain('averigua qué necesita y propón el servicio adecuado.\n');
+    expect(plain).not.toMatch(/tipo de web|Por defecto, /);
+  });
+
+  it('migra los negocios antiguos conservando el texto que tenía el prompt', async () => {
+    const legacy = withLegacyPromptDefaults(
+      exampleTenant({ pregunta_inicial: undefined, servicio_por_defecto: undefined }),
+    );
+    expect(legacy.pregunta_inicial).toBe('tipo de web o de negocio');
+    expect(legacy.servicio_por_defecto).toBe('reunion-inicial');
+    const custom = exampleTenant({ pregunta_inicial: 'tipo de corte' });
+    expect(withLegacyPromptDefaults(custom)).toBe(custom);
+  });
+
   it('se regenera con la hora actual en cada mensaje', async () => {
-    const s = setup('2026-10-27T09:00');
+    const s = await setup('2026-10-27T09:00');
     const llm = new ScriptedLLM([say('¡Hola!'), say('Claro')]);
     await s.send(llm, 'hola');
     s.clock.now = at('2026-10-28T17:20');
@@ -89,7 +121,7 @@ describe('system prompt', () => {
 
 describe('flujo de reserva', () => {
   it('hora pedida libre → se crea la cita en Calendar, Sheets y BD', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('consultar_disponibilidad', {
         servicio: 'reunión inicial',
@@ -133,13 +165,13 @@ describe('flujo de reserva', () => {
       8: '29/10/2026 10:00',
       10: 'Confirmada',
     });
-    const citas = appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
+    const citas = await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
     expect(citas).toHaveLength(1);
     expect(citas[0]!.calendarEventId).toBeTruthy();
   });
 
   it('hora pedida ocupada → se ofrecen alternativas, el cliente elige una y se crea', async () => {
-    const s = setup();
+    const s = await setup();
     s.calendar.block('cal@test', '2026-10-29T10:00:00+01:00', '2026-10-29T11:00:00+01:00');
     let ofrecidas: { inicio: string; texto: string }[] = [];
     const llm = new ScriptedLLM([
@@ -187,7 +219,7 @@ describe('flujo de reserva', () => {
     expect(offer).toContain('jueves 29/10/2026 a las 09:15');
     await s.send(llm, 'Me va bien la primera, por teléfono. Soy Pedro');
 
-    const citas = appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
+    const citas = await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
     expect(citas).toHaveLength(1);
     expect(citas[0]).toMatchObject({
       clientName: 'Pedro',
@@ -197,7 +229,7 @@ describe('flujo de reserva', () => {
   });
 
   it('no crea la cita si el cliente no ha dicho el nombre', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('crear_cita', {
         servicio: 'Reunión inicial gratuita',
@@ -215,7 +247,7 @@ describe('flujo de reserva', () => {
   });
 
   it('valida en código fechas pasadas y servicios inexistentes y devuelve el error al modelo', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('consultar_disponibilidad', { servicio: 'Diseño de logos', fecha_desde: '2026-10-29' }),
       (m) => {
@@ -241,7 +273,7 @@ describe('flujo de reserva', () => {
 
 describe('hora elegida por el cliente', () => {
   it('si el cliente pide una hora concreta, se comprueba esa hora aunque el modelo pase solo el día', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('consultar_disponibilidad', { servicio: 'Reunión inicial gratuita', fecha_desde: '2026-10-29' }),
       (m) => {
@@ -253,7 +285,7 @@ describe('hora elegida por el cliente', () => {
   });
 
   it('no reserva una hora que el cliente no ha elegido', async () => {
-    const s = setup();
+    const s = await setup();
     const crear = {
       servicio: 'Reunión inicial gratuita',
       ubicacion: 'Llamada telefónica',
@@ -282,7 +314,7 @@ describe('hora elegida por el cliente', () => {
   });
 
   it('una negativa no cuenta como aceptar la hora', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('consultar_disponibilidad', { servicio: 'Reunión inicial gratuita', fecha_desde: '2026-10-29' }),
       say('Tengo jueves 29/10/2026 a las 09:00. ¿Te va bien?'),
@@ -304,7 +336,7 @@ describe('hora elegida por el cliente', () => {
 });
 
 describe('modalidad de la cita', () => {
-  it('el prompt ofrece las modalidades disponibles', () => {
+  it('el prompt ofrece las modalidades disponibles', async () => {
     const p = buildSystemPrompt(exampleTenant(), {
       now: at('2026-10-27T12:35'),
       clientName: null,
@@ -316,7 +348,7 @@ describe('modalidad de la cita', () => {
   });
 
   it('no crea la cita si el cliente no ha elegido la modalidad, y sí cuando la dice', async () => {
-    const s = setup();
+    const s = await setup();
     const args = {
       servicio: 'Reunión inicial gratuita',
       ubicacion: 'Videollamada',
@@ -344,24 +376,26 @@ describe('modalidad de la cita', () => {
 
 describe('aviso de IA (Ley de IA de la UE)', () => {
   it('el primer mensaje siempre dice que es un asistente virtual, los siguientes no se repiten', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([say('¡Hola! ¿En qué te ayudo?'), say('Claro, dime.')]);
     expect(await s.send(llm, 'hola')).toBe(
-      '_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\n¡Hola! ¿En qué te ayudo?',
+      `_Te atiende el asistente virtual (IA) de Mi Estudio Web._\n\n¡Hola! ¿En qué te ayudo?\n\n${privacyNotice(s.tenant)}`,
     );
     expect(await s.send(llm, 'tengo una duda')).toBe('Claro, dime.');
   });
 
   it('no duplica el aviso si el modelo ya se presenta como asistente virtual', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([say('Hola, soy el asistente virtual de Mi Estudio Web.')]);
-    expect(await s.send(llm, 'hola')).toBe('Hola, soy el asistente virtual de Mi Estudio Web.');
+    expect(await s.send(llm, 'hola')).toBe(
+      `Hola, soy el asistente virtual de Mi Estudio Web.\n\n${privacyNotice(s.tenant)}`,
+    );
   });
 });
 
 describe('validaciones en código de lo que pide el modelo', () => {
   it('rechaza una fecha cuyo día de la semana no coincide con el que dijo el cliente', async () => {
-    const s = setup();
+    const s = await setup();
     const llm = new ScriptedLLM([
       call('consultar_disponibilidad', {
         servicio: 'Reunión inicial gratuita',
@@ -388,7 +422,7 @@ describe('validaciones en código de lo que pide el modelo', () => {
   });
 
   it('no crea una segunda cita del mismo servicio: obliga a reprogramar', async () => {
-    const s = setup();
+    const s = await setup();
     const crear = {
       servicio: 'Reunión inicial gratuita',
       ubicacion: 'Videollamada',
@@ -405,13 +439,13 @@ describe('validaciones en código de lo que pide el modelo', () => {
     ]);
     await s.send(llm, 'Soy Jorge, el jueves a las 10 por videollamada');
     await s.send(llm, 'Pásamela al viernes a las 10');
-    expect(appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')).toHaveLength(1);
+    expect(await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')).toHaveLength(1);
   });
 });
 
 describe('respuesta del cliente a un cambio hecho por el negocio', () => {
   async function changedByBusiness() {
-    const s = setup();
+    const s = await setup();
     const r = await s.booking.create(s.tenant, {
       service: s.tenant.servicios[0]!,
       location: s.tenant.ubicaciones[0]!,
@@ -422,7 +456,7 @@ describe('respuesta del cliente a un cambio hecho por el negocio', () => {
     if (!r.creada) throw new Error('debería crearse');
     const moved = await s.booking.reschedule(s.tenant, r.cita, at('2026-10-30T12:00'), { byBusiness: true });
     if (!moved.creada) throw new Error('debería moverse');
-    return { ...s, id: r.cita.id };
+    return { ...s, id: r.cita.code };
   }
 
   it('si el cliente acepta, se confirma la cita y deja de estar pendiente', async () => {
@@ -446,7 +480,7 @@ describe('respuesta del cliente a un cambio hecho por el negocio', () => {
     ]);
     const reply = await s.send(llm, 'Sí, me viene bien');
     expect(reply).toContain('confirmada');
-    expect(appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')[0]).toMatchObject({
+    expect((await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01'))[0]).toMatchObject({
       pendingConfirmation: false,
       status: 'reprogramada',
     });
@@ -472,7 +506,7 @@ describe('respuesta del cliente a un cambio hecho por el negocio', () => {
     ]);
     await s.send(llm, 'Ese día no puedo, ¿el lunes a las 10?');
     await s.send(llm, 'Sí, perfecto');
-    expect(appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')[0]).toMatchObject({
+    expect((await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01'))[0]).toMatchObject({
       pendingConfirmation: false,
       start: '2026-11-02T09:00:00.000Z',
     });
@@ -481,7 +515,7 @@ describe('respuesta del cliente a un cambio hecho por el negocio', () => {
 
 describe('red de seguridad de citas cambiadas por el negocio', () => {
   it('si el modelo intenta crear otra cita, se mueve la pendiente en vez de duplicarla', async () => {
-    const s = setup();
+    const s = await setup();
     const r = await s.booking.create(s.tenant, {
       service: s.tenant.servicios[0]!,
       location: s.tenant.ubicaciones[0]!,
@@ -499,12 +533,12 @@ describe('red de seguridad de citas cambiadas por el negocio', () => {
         nombre_cliente: 'Marta Ruiz',
       }),
       (m) => {
-        expect(lastTool(m)).toMatchObject({ reprogramada: true, cita: { id: r.cita.id } });
+        expect(lastTool(m)).toMatchObject({ reprogramada: true, cita: { id: r.cita.code } });
         return say('Movida al lunes 02/11/2026 a las 09:00.')(m);
       },
     ]);
     await s.send(llm, 'Mejor el lunes a primera hora');
-    const citas = appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
+    const citas = await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01');
     expect(citas).toHaveLength(1);
     expect(citas[0]).toMatchObject({
       id: r.cita.id,
@@ -516,7 +550,7 @@ describe('red de seguridad de citas cambiadas por el negocio', () => {
 
 describe('doble reserva', () => {
   it('dos peticiones simultáneas al mismo hueco crean una sola cita', async () => {
-    const s = setup();
+    const s = await setup();
     const service = s.tenant.servicios[0]!;
     const location = s.tenant.ubicaciones[0]!;
     const req = (phone: string, clientName: string) =>
@@ -528,11 +562,11 @@ describe('doble reserva', () => {
     expect(fallida).toMatchObject({ creada: false, motivo: 'ocupado' });
     if (fallida && !fallida.creada) expect(fallida.alternativas.length).toBeGreaterThan(0);
     expect(s.calendar.events.size).toBe(1);
-    expect(appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')).toHaveLength(1);
+    expect(await appointmentsInRange(s.db, s.tenant.id, '2026-10-01', '2026-12-01')).toHaveLength(1);
   });
 
   it('cancelar y reprogramar actualizan Calendar, Sheets (sin borrar la fila) y BD', async () => {
-    const s = setup();
+    const s = await setup();
     const service = s.tenant.servicios[0]!;
     const location = s.tenant.ubicaciones[0]!;
     const r = await s.booking.create(s.tenant, {
@@ -551,10 +585,10 @@ describe('doble reserva', () => {
     });
     expect(s.sheets.rows[1]![10]).toBe('Reprogramada');
 
-    await s.booking.cancel(s.tenant, s.booking.findForClient(s.tenant, PHONE, r.cita.id));
+    await s.booking.cancel(s.tenant, await s.booking.findForClient(s.tenant, PHONE, r.cita.code));
     expect(s.sheets.rows).toHaveLength(2);
     expect(s.sheets.rows[1]![10]).toBe('Cancelada');
     expect([...s.calendar.events.values()][0]).toMatchObject({ cancelled: true });
-    expect(() => s.booking.findForClient(s.tenant, '34999999999', r.cita.id)).toThrow(/No existe/);
+    await expect(s.booking.findForClient(s.tenant, '34999999999', r.cita.code)).rejects.toThrow(/No existe/);
   });
 });
