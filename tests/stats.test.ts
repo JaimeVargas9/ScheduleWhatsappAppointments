@@ -6,6 +6,7 @@ import { tenantStats } from '../src/admin/stats.js';
 import { recordMetric } from '../src/db/metrics.js';
 import { addMessage, getOrCreateConversation } from '../src/db/repos.js';
 import { conversations, metrics } from '../src/db/schema.js';
+import { eq } from 'drizzle-orm';
 import { setup } from './panel.js';
 import { DateTime } from 'luxon';
 
@@ -42,7 +43,7 @@ describe('estadísticas (NEG-01)', () => {
     await addMessage(s.db, { conversationId: lost.id, role: 'user', content: 'precio?' });
     await getOrCreateConversation(s.db, t.id, '34600000002', 'y@s.whatsapp.net');
     const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
-    await s.db.update(conversations).set({ updatedAt: twoDaysAgo });
+    await s.db.update(conversations).set({ updatedAt: twoDaysAgo }).where(eq(conversations.id, lost.id));
 
     const from = new Date(Date.now() - 7 * 86_400_000);
     const stats = await tenantStats(s.db, t.id, from, new Date());
